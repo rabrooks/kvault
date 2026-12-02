@@ -19,10 +19,23 @@ const VERSION = "__KVAULT_VERSION__";
 const BIN = process.env.KVAULT_BIN || "kvault";
 /** Messages sent to `kvault hook stop`: the first prompt plus the latest. */
 const MAX_MESSAGES = 400;
-/** Characters kept of a message's text, and of a patch. */
+/** UTF-16 units kept of a message's text, and of a tool argument. */
 const MAX_TEXT = 8_000;
-/** Tool arguments kvault reads; the rest (file contents, edits) stay behind. */
+/**
+ * Most bytes of JSON sent to `kvault hook stop`. kvault refuses input over
+ * 4 MiB (`STDIN_MAX` in src/hooks.rs); this leaves room to spare.
+ */
+const MAX_BYTES = 3 * 1024 * 1024;
+/**
+ * Tool arguments kvault reads; the rest (file contents, edits) stay behind.
+ * Keep in step with `record_tool` in src/capture.rs.
+ */
 const TOOL_KEYS = ["path", "filePath", "file_path", "command", "patchText"];
+/**
+ * The lines of a patch that name its files, the only part kvault reads. Keep in
+ * step with `patch_files` in src/capture.rs.
+ */
+const PATCH_HEADER = /^\*\*\* (Add File|Update File|Delete File|Move to): /;
 
 /**
  * A message in the neutral form `kvault hook --harness opencode` reads. `at` is
@@ -88,6 +101,10 @@ function sessions(log: (msg: string) => void) {
 	}
 
 	return {
+		/** Settles once every capture started so far has finished. */
+		settled(): Promise<unknown> {
+			return Promise.all(captures.values());
+		},
 		/** The brief for a session; `resumed` says it already had history here. */
 		brief(sessionID: string, cwd: string, resumed: () => Promise<boolean>) {
 			let p = briefs.get(sessionID);
@@ -99,20 +116,15 @@ function sessions(log: (msg: string) => void) {
 		},
 		capture(event: "stop" | "pre-compact", sessionID: string, cwd: string, messages: () => Promise<Message[]>) {
 			const prev = captures.get(sessionID) ?? Promise.resolve();
+			// Never rejects: a rejected link would make every later capture of
+			// the session skip its turn.
 			const next = prev.then(async () => {
-				let all: Message[];
 				try {
-					all = await messages();
+					const payload = fit(sessionID, cwd, await messages());
+					if (payload) await kvault([event], payload, 10_000);
 				} catch {
-					return;
+					// The session could not be read; the next capture tries again.
 				}
-				const { kept, partial } = trim(all);
-				if (kept.length === 0) return;
-				await kvault(
-					[event],
-					{ session_id: sessionID, cwd, messages: kept, partial, adapter_version: VERSION },
-					10_000,
-				);
 			});
 			captures.set(sessionID, next);
 			return next;
@@ -120,28 +132,64 @@ function sessions(log: (msg: string) => void) {
 	};
 }
 
-/** The first prompt and the latest messages, with long text cut. */
-function trim(all: Message[]): { kept: Message[]; partial: boolean } {
-	const cut = (m: Message): Message => ({
-		...m,
-		text: m.text.slice(0, MAX_TEXT),
-		tools: m.tools.map((t) => ({ name: t.name, input: pick(t.input), at: t.at })),
-	});
-	if (all.length <= MAX_MESSAGES) return { kept: all.map(cut), partial: false };
-	const first = all.findIndex((m) => m.role === "user");
-	const tail = all.slice(-(MAX_MESSAGES - 1));
-	const head = first >= 0 && first < all.length - tail.length ? [all[first]] : [];
-	return { kept: [...head, ...tail].map(cut), partial: true };
+/**
+ * The hook input for a capture: the first prompt and as many of the latest
+ * messages as fit in MAX_MESSAGES and MAX_BYTES, with long text cut. Nothing
+ * when there are no messages.
+ */
+function fit(sessionID: string, cwd: string, all: Message[]) {
+	const slim = all.map(slimMessage);
+	const first = slim.findIndex((m) => m.role === "user");
+	let tail = slim.slice(-(MAX_MESSAGES - 1));
+	let partial = slim.length > tail.length;
+	for (;;) {
+		const head = first >= 0 && first < slim.length - tail.length ? [slim[first]] : [];
+		const messages = [...head, ...tail];
+		if (messages.length === 0) return undefined;
+		const payload = { session_id: sessionID, cwd, messages, partial, adapter_version: VERSION };
+		if (tail.length <= 1 || Buffer.byteLength(JSON.stringify(payload)) <= MAX_BYTES) return payload;
+		// Too big: drop the oldest tenth of the tail and measure again.
+		tail = tail.slice(Math.ceil(tail.length / 10));
+		partial = true;
+	}
 }
 
+function slimMessage(m: Message): Message {
+	return {
+		...m,
+		text: cut(m.text ?? "", MAX_TEXT),
+		tools: m.tools.map((t) => ({ name: t.name, input: pick(t.input), at: t.at })),
+	};
+}
+
+/** The tool arguments kvault reads, cut to size; of a patch, only its file headers. */
 function pick(input: unknown): Record<string, unknown> {
 	const out: Record<string, unknown> = {};
 	if (!input || typeof input !== "object") return out;
 	for (const k of TOOL_KEYS) {
 		const v = (input as Record<string, unknown>)[k];
-		if (typeof v === "string") out[k] = v.slice(0, MAX_TEXT);
+		if (typeof v !== "string") continue;
+		out[k] =
+			k === "patchText"
+				? v
+						.split("\n")
+						.filter((l) => PATCH_HEADER.test(l))
+						.map((l) => cut(l, 1_000))
+						.join("\n")
+				: cut(v, MAX_TEXT);
 	}
 	return out;
+}
+
+/**
+ * `s` cut to at most `n` UTF-16 units, never between the two halves of a
+ * surrogate pair: JSON.stringify writes a lone half as `\udXXX`, which is not
+ * valid Unicode, and kvault would refuse the whole input.
+ */
+function cut(s: string, n: number): string {
+	if (s.length <= n) return s;
+	const end = s.charCodeAt(n - 1);
+	return s.slice(0, end >= 0xd800 && end <= 0xdbff ? n - 1 : n);
 }
 
 function iso(ms: number | undefined): string | undefined {
@@ -157,7 +205,7 @@ function v2Messages(list: V2Messages): Message[] {
 	const out: Message[] = [];
 	for (const m of list) {
 		if (m.type === "user") {
-			out.push({ role: "user", at: iso(m.time.created), text: m.text, tools: [] });
+			out.push({ role: "user", at: iso(m.time.created), text: m.text ?? "", tools: [] });
 		} else if (m.type === "assistant") {
 			const text = m.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n");
 			const tools = m.content.flatMap((c) =>
@@ -203,6 +251,24 @@ async function setup(ctx: V2Context) {
 		if (brief) event.system.push({ type: "text", text: brief });
 	});
 
+	const capture = async (kind: "stop" | "pre-compact", id: string) => {
+		if (await isChild(id)) return;
+		await state.capture(kind, id, await cwd(id), async () =>
+			v2Messages(await ctx.session.context({ sessionID: id })),
+		);
+	};
+
+	// The note is written in the idle hook, which opencode awaits before the
+	// session goes idle. The execution-succeeded event comes too late for that:
+	// `opencode run` exits as the session goes idle, before the event's capture
+	// has finished. The hook is experimental; without it, the event serves.
+	let idleHook = true;
+	try {
+		await ctx.session.hook("experimental.idle", (event) => capture("stop", event.sessionID));
+	} catch {
+		idleHook = false;
+	}
+
 	const controller = new AbortController();
 	void (async () => {
 		const events = ctx.event.subscribe({
@@ -210,15 +276,14 @@ async function setup(ctx: V2Context) {
 			signal: controller.signal,
 		});
 		for await (const e of events) {
-			const id = e.data.sessionID;
-			if (await isChild(id)) continue;
-			const kind = e.type === "session.compaction.started" ? "pre-compact" : "stop";
-			void state.capture(kind, id, await cwd(id), async () =>
-				v2Messages(await ctx.session.context({ sessionID: id })),
-			);
+			if (e.type === "session.compaction.started") void capture("pre-compact", e.data.sessionID);
+			else if (!idleHook) void capture("stop", e.data.sessionID);
 		}
 	})().catch(() => {});
-	return () => controller.abort();
+	return async () => {
+		controller.abort();
+		await state.settled();
+	};
 }
 
 // ---- V1 ---------------------------------------------------------------------

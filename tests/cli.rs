@@ -335,3 +335,30 @@ fn update_check_fails_cleanly_when_the_fetch_fails() {
         .failure()
         .stderr(predicate::str::contains("update check"));
 }
+
+#[test]
+fn setup_pi_ignores_an_empty_agent_dir_and_expands_a_tilde() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    for (value, expected) in [
+        ("", home.path().join(".pi/agent/extensions/kvault.ts")),
+        (
+            "~/pi-work",
+            home.path().join("pi-work/extensions/kvault.ts"),
+        ),
+    ] {
+        kvault()
+            .current_dir(cwd.path())
+            .env("HOME", home.path())
+            .env("PI_CODING_AGENT_DIR", value)
+            .args(["setup", "pi"])
+            .assert()
+            .success();
+        assert!(expected.is_file(), "{value:?}: no {}", expected.display());
+    }
+    assert_eq!(
+        std::fs::read_dir(cwd.path()).unwrap().count(),
+        0,
+        "nothing written relative to the working directory"
+    );
+}

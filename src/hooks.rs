@@ -33,8 +33,9 @@ use crate::store::Store;
 use crate::update;
 
 /// Most stdin bytes a hook reads. Claude Code sends a few hundred; the
-/// opencode plugin sends the session's messages, capped below this.
-const STDIN_MAX: u64 = 4 << 20;
+/// opencode plugin sends the session's messages and keeps them under
+/// 3 MiB of `JSON`, leaving room to spare. Keep the two in step.
+pub const STDIN_MAX: u64 = 4 << 20;
 
 /// The fields of a hook's input kvault uses; the rest are ignored.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -142,8 +143,15 @@ fn read_stdin() -> Result<HookInput> {
     let mut buf = String::new();
     std::io::stdin()
         .lock()
-        .take(STDIN_MAX)
+        .take(STDIN_MAX + 1)
         .read_to_string(&mut buf)?;
+    // Cut off, the JSON would fail to parse with a message about its end;
+    // say what actually happened.
+    if buf.len() as u64 > STDIN_MAX {
+        return Err(Error::Other(anyhow::anyhow!(
+            "hook input is over {STDIN_MAX} bytes; not read"
+        )));
+    }
     if buf.trim().is_empty() {
         return Ok(HookInput::default());
     }

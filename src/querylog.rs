@@ -29,11 +29,17 @@ use crate::error::Result;
 /// runs, which is what ties a query to the transcript that used it, with
 /// the harness each one means. `KVAULT_SESSION_ID` is for adapters of
 /// agents that set none of their own.
+///
+/// The first one set wins. An agent started from another agent's shell
+/// inherits the outer agent's variable along with setting its own, so the
+/// order decides which session a query belongs to. Claude Code comes last:
+/// it is the agent the others are most often started from (`pi -p` or
+/// `opencode run` in its Bash tool), and seldom the one started inside them.
 pub const SESSION_ENVS: [(&str, Option<&str>); 4] = [
     ("KVAULT_SESSION_ID", None),
-    ("CLAUDE_CODE_SESSION_ID", Some("claude")),
     ("PI_SESSION_ID", Some("pi")),
     ("OPENCODE_SESSION_ID", Some("opencode")),
+    ("CLAUDE_CODE_SESSION_ID", Some("claude")),
 ];
 
 /// The session the current process runs in, and its harness when known.
