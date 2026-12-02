@@ -50,6 +50,11 @@ pub struct CaptureInput<'a> {
     pub session_id: &'a str,
     pub cwd: &'a Path,
     pub transcript_path: Option<&'a Path>,
+    /// The session's messages, from an adapter of a harness whose transcript
+    /// kvault cannot read; used instead of `transcript_path`.
+    pub messages: Option<&'a [Message]>,
+    /// `messages` leaves out part of the session.
+    pub partial: bool,
     /// Supplied by the Stop hook; `PreCompact` falls back to the transcript.
     pub last_assistant_message: Option<&'a str>,
 }
@@ -118,10 +123,7 @@ pub fn run(config: &Config, store: &Store, input: &CaptureInput<'_>) -> Result<O
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
     });
-    let transcript = match input.transcript_path {
-        Some(p) if p.is_file() => scan_transcript(p, input.harness)?,
-        _ => Transcript::default(),
-    };
+    let transcript = read_transcript(input)?;
     let last = input
         .last_assistant_message
         .filter(|m| !m.trim().is_empty())
@@ -179,14 +181,29 @@ fn files_in_note(path: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The session's transcript: its messages when the adapter sent them, else
+/// its transcript file when there is one, else nothing.
+///
+/// # Errors
+/// Returns an error if the transcript file cannot be read.
+pub fn read_transcript(input: &CaptureInput<'_>) -> Result<Transcript> {
+    if let Some(messages) = input.messages {
+        return Ok(scan_messages(messages, input.partial, input.cwd));
+    }
+    match input.transcript_path {
+        Some(p) if p.is_file() => scan_transcript(p, input.harness),
+        _ => Ok(Transcript::default()),
+    }
+}
+
 /// Eight filename-safe characters of the session id that tell sessions
-/// apart: the first eight, except for a version 7 UUID (pi's ids), which starts
-/// with a timestamp shared by every session begun in the same minute or so,
-/// and gets its last eight.
+/// apart: the first eight, except for ids that start with a timestamp
+/// shared by every session begun in the same minute or so, which get their
+/// last eight. Those are version 7 UUIDs (pi) and `ses_` ids (opencode).
 #[must_use]
 pub fn short_session(id: &str) -> String {
     let safe = id.chars().filter(char::is_ascii_alphanumeric);
-    if is_uuid_v7(id) {
+    if is_uuid_v7(id) || id.starts_with("ses_") {
         let all: Vec<char> = safe.collect();
         all[all.len().saturating_sub(8)..].iter().collect()
     } else {
@@ -375,6 +392,8 @@ pub fn scan_transcript(path: &Path, harness: Harness) -> Result<Transcript> {
     let scan = match harness {
         Harness::Claude => scan_line,
         Harness::Pi => scan_pi_line,
+        // opencode keeps no transcript file; its plugin sends the messages.
+        Harness::Opencode => return Ok(Transcript::default()),
     };
     let file = File::open(path)?;
     let len = file.metadata()?.len();
@@ -427,7 +446,7 @@ struct Record {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
-    message: Option<Message>,
+    message: Option<ClaudeMessage>,
     #[serde(default)]
     timestamp: Option<String>,
     #[serde(default, rename = "isSidechain")]
@@ -437,7 +456,7 @@ struct Record {
 }
 
 #[derive(Deserialize)]
-struct Message {
+struct ClaudeMessage {
     #[serde(default)]
     content: Value,
 }
@@ -482,6 +501,73 @@ pub fn scan_line(line: &str, t: &mut Transcript) {
         }
         _ => {}
     }
+}
+
+/// One message of a session, in the neutral form an adapter sends when
+/// kvault cannot read the harness's own transcript.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Message {
+    /// `user` or `assistant`; anything else is skipped.
+    pub role: String,
+    /// When it was written, RFC 3339.
+    pub at: Option<String>,
+    pub text: String,
+    pub tools: Vec<ToolCall>,
+}
+
+/// A tool call as the model made it: the tool's name and its arguments.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ToolCall {
+    pub name: String,
+    pub input: Value,
+    /// When the tool ran, RFC 3339, if the harness says. A message can be
+    /// stamped when it was created, before the session's brief was logged,
+    /// and its tool calls would then never count as using the brief.
+    pub at: Option<String>,
+}
+
+/// Fold an adapter's messages into a scan, in order. Relative tool paths
+/// resolve against `cwd`.
+#[must_use]
+pub fn scan_messages(messages: &[Message], partial: bool, cwd: &Path) -> Transcript {
+    let mut t = Transcript {
+        partial,
+        cwd: Some(cwd.to_string_lossy().into_owned()),
+        ..Transcript::default()
+    };
+    for m in messages {
+        match m.role.as_str() {
+            "user" => {
+                if t.started.is_none() {
+                    t.started.clone_from(&m.at);
+                }
+                if is_prompt(&m.text) {
+                    t.prompts += 1;
+                    if t.first_prompt.is_none() {
+                        t.first_prompt = Some(m.text.clone());
+                    }
+                }
+            }
+            "assistant" => {
+                for call in &m.tools {
+                    let at = call.at.as_deref().or(m.at.as_deref());
+                    record_tool(&call.name, &call.input, at, &mut t);
+                }
+                if !m.text.trim().is_empty() {
+                    t.actions.push(Action {
+                        at: m.at.clone(),
+                        kind: ActionKind::Said,
+                        text: m.text.clone(),
+                    });
+                    t.last_assistant = Some(m.text.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    t
 }
 
 /// The parts of a pi session record kvault reads: `message` entries. The
@@ -598,8 +684,9 @@ fn is_prompt(s: &str) -> bool {
 }
 
 /// Record one tool call. Tool names are matched without regard to case, so
-/// one table serves Claude Code (`Read`, `file_path`) and pi (`read`,
-/// `path`).
+/// one table serves Claude Code (`Read`, `file_path`), pi (`read`, `path`)
+/// and opencode (`read`, `filePath` in V1 and `path` in V2; `shell` or
+/// `bash`; `patch` or `apply_patch`, whose patch text names the files).
 fn record_tool(name: &str, input: &Value, at: Option<&str>, t: &mut Transcript) {
     let name = name.to_ascii_lowercase();
     let mut act = |kind, text: &str| {
@@ -609,9 +696,16 @@ fn record_tool(name: &str, input: &Value, at: Option<&str>, t: &mut Transcript) 
             text: text.to_owned(),
         });
     };
-    if name == "bash" {
+    if name == "bash" || name == "shell" {
         if let Some(cmd) = input["command"].as_str() {
             act(ActionKind::Shell, cmd);
+        }
+        return;
+    }
+    if name == "patch" || name == "apply_patch" {
+        let text = input["patchText"].as_str().unwrap_or_default();
+        for path in patch_files(text) {
+            record_file(&path, true, at, t);
         }
         return;
     }
@@ -620,19 +714,43 @@ fn record_tool(name: &str, input: &Value, at: Option<&str>, t: &mut Transcript) 
         "read" => false,
         _ => return,
     };
-    let Some(path) = ["file_path", "notebook_path", "path"]
+    let Some(path) = ["file_path", "notebook_path", "filePath", "path"]
         .iter()
         .find_map(|k| input[*k].as_str())
     else {
         return;
     };
+    record_file(path, edit, at, t);
+}
+
+/// The files a patch in opencode's format adds, updates, deletes or moves
+/// to: its `*** Add File: <path>` lines and the like.
+fn patch_files(text: &str) -> Vec<String> {
+    const HEADERS: [&str; 4] = [
+        "*** Add File: ",
+        "*** Update File: ",
+        "*** Delete File: ",
+        "*** Move to: ",
+    ];
+    text.lines()
+        .filter_map(|l| HEADERS.iter().find_map(|h| l.strip_prefix(h)))
+        .map(|p| p.trim().to_owned())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+fn record_file(path: &str, edit: bool, at: Option<&str>, t: &mut Transcript) {
     let path = match &t.cwd {
         Some(cwd) if Path::new(path).is_relative() => {
             Path::new(cwd).join(path).to_string_lossy().into_owned()
         }
         _ => path.to_owned(),
     };
-    act(ActionKind::File, &path);
+    t.actions.push(Action {
+        at: at.map(str::to_owned),
+        kind: ActionKind::File,
+        text: path.clone(),
+    });
     let touch = t.files.entry(path).or_default();
     if edit {
         touch.edits += 1;
@@ -1167,6 +1285,32 @@ mod tests {
         assert_eq!(short_session("da5fb1ee-d800-4ba5"), "da5fb1ee");
         assert_eq!(short_session("../x"), "x");
         assert_eq!(short_session(""), "");
+    }
+
+    #[test]
+    fn a_tool_call_carries_its_own_time_over_its_message() {
+        let msgs: Vec<Message> = serde_json::from_value(serde_json::json!([
+            {"role":"user","at":"2026-12-02T09:00:00Z","text":"go"},
+            {"role":"assistant","at":"2026-12-02T09:00:01Z","text":"","tools":[
+                {"name":"read","input":{"filePath":"/p/a.rs"},"at":"2026-12-02T09:00:05Z"},
+                {"name":"read","input":{"path":"b.rs"}}
+            ]}
+        ]))
+        .unwrap();
+        let t = scan_messages(&msgs, false, Path::new("/p"));
+        let at: Vec<_> = t
+            .actions
+            .iter()
+            .map(|a| (a.text.as_str(), a.at.as_deref()))
+            .collect();
+        assert_eq!(
+            at,
+            [
+                ("/p/a.rs", Some("2026-12-02T09:00:05Z")),
+                ("/p/b.rs", Some("2026-12-02T09:00:01Z")),
+            ]
+        );
+        assert_eq!(t.started.as_deref(), Some("2026-12-02T09:00:00Z"));
     }
 
     #[test]

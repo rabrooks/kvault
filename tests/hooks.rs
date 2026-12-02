@@ -845,3 +845,115 @@ fn pi_queries_carry_the_session_from_pi_session_id() {
     assert_eq!(q["session"], "019ad6f2");
     assert_eq!(q["harness"], "pi");
 }
+
+/// The messages the opencode plugin sends: V1 tools with `filePath`, a V2
+/// relative `path`, a patch, the shell under both names, and a final answer.
+fn opencode_messages(cwd: &Path) -> serde_json::Value {
+    serde_json::json!([
+        {"role":"user","at":"2026-12-02T09:00:00.000Z","text":"Make the store use WAL mode","tools":[]},
+        {"role":"assistant","at":"2026-12-02T09:00:01.000Z","text":"Looking.","tools":[
+            {"name":"read","input":{"filePath": cwd.join("src/store.rs")}},
+            {"name":"bash","input":{"command":"kvault get 1a2b3c4d"}}
+        ]},
+        {"role":"assistant","at":"2026-12-02T09:00:02.000Z","text":"","tools":[
+            {"name":"edit","input":{"path":"src/store.rs"}},
+            {"name":"apply_patch","input":{"patchText":"*** Begin Patch\n*** Update File: src/index.rs\n@@\n-a\n+b\n*** Add File: src/wal.rs\n+x\n*** End Patch"}},
+            {"name":"shell","input":{"command":"cargo test"}}
+        ]},
+        {"role":"assistant","at":"2026-12-02T09:00:03.000Z","text":"WAL is on, from opencode.","tools":[]}
+    ])
+}
+
+fn opencode_hook(e: &Env, event: &str, input: &serde_json::Value) -> serde_json::Value {
+    let out = e
+        .kvault()
+        .args(["hook", event, "--harness", "opencode"])
+        .write_stdin(input.to_string())
+        .assert()
+        .success();
+    let text = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    serde_json::from_str(&text).unwrap_or_else(|err| panic!("{err}: {text:?}"))
+}
+
+#[test]
+fn opencode_session_start_returns_the_brief_as_context() {
+    let e = env(None);
+    let cwd = e.fx.base.join("proj-a");
+    let v = opencode_hook(
+        &e,
+        "session-start",
+        &serde_json::json!({"session_id":"ses_4f2a1c0e9ffeAbCdEfGhIjKlMn","cwd":cwd,"source":"startup",
+            "adapter_version":"0.0.1"}),
+    );
+    let ctx = v["context"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no context in {v}"));
+    assert!(ctx.contains("Architecture"), "{ctx}");
+    assert!(
+        v["notices"][0]
+            .as_str()
+            .unwrap()
+            .contains("kvault setup opencode"),
+        "{v}"
+    );
+    assert_eq!(e.log(), "", "hook logged an error");
+    let brief = query_log(&e)
+        .into_iter()
+        .find(|l| l["event"] == "brief")
+        .unwrap();
+    assert_eq!(brief["harness"], "opencode");
+}
+
+#[test]
+fn opencode_stop_writes_the_session_note_from_the_messages() {
+    let e = env(None);
+    let cwd = e.fx.base.join("proj-a");
+    for id in [
+        "ses_4f2a1c0e9ffeAbCdEfGhIjKlMn",
+        "ses_4f2a1c0e9ffeZyXwVuTsRqPoNm",
+    ] {
+        let v = opencode_hook(
+            &e,
+            "stop",
+            &serde_json::json!({"session_id":id,"cwd":cwd,"messages":opencode_messages(&cwd)}),
+        );
+        assert_eq!(v, serde_json::json!({}));
+    }
+    assert_eq!(e.log(), "", "hook logged an error");
+
+    let mut names: Vec<_> = std::fs::read_dir(cwd.join("notes/sessions"))
+        .unwrap()
+        .map(|d| d.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    // Ids begun the same moment share their start; the tail tells them apart.
+    assert_eq!(names, ["2026-12-02-GhIjKlMn.md", "2026-12-02-TsRqPoNm.md"]);
+    let text = std::fs::read_to_string(cwd.join("notes/sessions").join(&names[0])).unwrap();
+    assert!(
+        text.contains("title: Make the store use WAL mode\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("- src/store.rs (edited ×1, read ×1)"),
+        "{text}"
+    );
+    assert!(text.contains("- src/index.rs (edited ×1)"), "{text}");
+    assert!(text.contains("- src/wal.rs (edited ×1)"), "{text}");
+    assert!(text.contains("WAL is on, from opencode."), "{text}");
+}
+
+#[test]
+fn opencode_queries_carry_the_session_from_opencode_session_id() {
+    let e = env(None);
+    e.kvault()
+        .current_dir(e.fx.base.join("proj-a"))
+        .env("OPENCODE_SESSION_ID", "ses_4f2a1c0e9ffeAbCdEfGhIjKlMn")
+        .args(["recall", "lambda cold start"])
+        .assert()
+        .success();
+    let q = query_log(&e)
+        .into_iter()
+        .find(|l| l["event"] == "query")
+        .unwrap();
+    assert_eq!(q["harness"], "opencode");
+}

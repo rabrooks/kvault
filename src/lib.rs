@@ -2,8 +2,8 @@
 //!
 //! Markdown files on disk are the only source of truth. kvault derives a
 //! disposable `SQLite` index (`FTS5` over heading-level chunks, links, tags) and
-//! exposes token-budgeted retrieval to agents through a CLI and Claude Code
-//! hooks; an MCP adapter is planned.
+//! exposes token-budgeted retrieval to agents through a CLI and the hooks of
+//! Claude Code, pi and opencode; an MCP adapter is planned.
 //!
 //! # Module map
 //!

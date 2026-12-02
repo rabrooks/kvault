@@ -177,8 +177,12 @@ fn setup(args: &SetupArgs) -> kvault::Result<()> {
     for line in &outcome.lines {
         outln!("{line}");
     }
-    if !uninstall && harness == Harness::Pi {
-        outln!("Start a new pi session, or run /reload in one, to load it.");
+    if !uninstall {
+        match harness {
+            Harness::Pi => outln!("Start a new pi session, or run /reload in one, to load it."),
+            Harness::Opencode => outln!("Restart opencode to load it."),
+            Harness::Claude => {}
+        }
     }
     Ok(())
 }

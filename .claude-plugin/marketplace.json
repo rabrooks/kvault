@@ -10,7 +10,7 @@
     {
       "name": "kvault",
       "source": "./",
-      "description": "Shared memory for coding agents. kvault indexes the markdown notes you already keep and gives Claude Code a session-start brief and token-budgeted search across every project. One Rust binary, no daemon, no LLM.",
+      "description": "Shared memory for coding agents. kvault indexes the markdown notes you already keep and gives Claude Code, pi and opencode a session-start brief and token-budgeted search across every project. One Rust binary, no daemon, no LLM.",
       "category": "productivity"
     }
   ]
