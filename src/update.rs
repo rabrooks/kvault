@@ -171,8 +171,8 @@ pub fn adapter_notice(harness: Harness, adapter: &str) -> Option<String> {
     let name = harness.as_str();
     (adapter < binary).then(|| {
         format!(
-            "kvault: the {name} extension is {adapter} but the kvault binary is {binary}. \
-             Update the extension and skill: kvault setup {name}"
+            "kvault: the {name} integration is {adapter} but the kvault binary is {binary}. \
+             Update it and the skill: kvault setup {name}"
         )
     })
 }

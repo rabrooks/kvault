@@ -1,17 +1,21 @@
 # kvault
 
 Shared memory for coding agents. kvault indexes the markdown notes you already keep and gives
-Claude Code a session-start brief and token-budgeted search across every project. One Rust
-binary, no daemon, no LLM.
+Claude Code, pi and opencode a session-start brief and token-budgeted search across every
+project. One Rust binary, no daemon, no LLM.
 
 Markdown files on disk are the only source of truth. kvault derives a disposable SQLite index
-(FTS5 over heading-level chunks, links, tags) and serves it through a CLI and Claude Code
-hooks; an MCP adapter is planned.
+(FTS5 over heading-level chunks, links, tags) and serves it through a CLI and each agent's
+hooks: the Claude Code plugin, a pi extension and an opencode plugin. An MCP adapter is
+planned. Every agent reads and writes the same notes, so what one session records, the next
+session in any of them sees.
 
 ## Status
 
 **0.3.0, beta, in trial use.** Indexing, search, budgeted recall, the session brief, the
 Claude Code hooks and skill, session capture, `add`, the query log and `report` all work.
+The pi and opencode integrations (`kvault setup pi|opencode`) are new and have been run
+end to end only in scripted sessions.
 Two commands are declared but not built, and exit with code 3 saying so: `links` (link
 neighbours of a note) and `serve` (an MCP stdio adapter, behind `--features mcp`). Links
 are already extracted and used by the brief; there is no link-based ranking yet.
@@ -68,6 +72,14 @@ carries the hook definitions and the skill, and its hooks call `kvault` from `PA
 ```
 
 or, for a single session without installing, `claude --plugin-dir <path to a clone of this repo>`.
+
+For pi or opencode, `kvault setup` installs the integration and the skill instead (see
+[pi integration](#pi-integration) and [opencode integration](#opencode-integration)):
+
+```bash
+kvault setup pi
+kvault setup opencode
+```
 
 Your notes and queries are never uploaded. The one network request kvault makes is a
 once-a-day look at crates.io for a newer release (see [Upgrade notices](#upgrade-notices)),
@@ -313,6 +325,42 @@ branch are included. pi's tools take paths relative to the session's working dir
 the note lists them against the project like Claude Code's. pi sets `PI_SESSION_ID` in
 the shells it runs, which ties `recall` and `search` calls to the session for the query log.
 
+## opencode integration
+
+```bash
+kvault setup opencode               # writes the plugin and the skill
+kvault setup opencode --uninstall   # removes them
+```
+
+`setup` writes `plugins/kvault.ts` in opencode's global config directory
+(`OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`). It
+also writes the skill to `~/.agents/skills/kvault`, as for pi. opencode also reads
+`~/.claude/skills`, but kvault writes no second copy, which opencode would load twice. The
+same marking, `--force` and upgrade notice rules apply as for pi. Restart opencode to load
+the plugin.
+
+One plugin file serves both opencode lines: V2 (2.x) calls its `setup()` and V1 (1.18.29
+or later) its `server()`.
+
+| | V2 | V1 |
+|---|---|---|
+| brief | `context` hook: added to the system instructions of every agent-loop model call | `experimental.chat.system.transform`, likewise; it also reaches the title-generation call, which V1 does not tell apart |
+| session note | `session.execution.succeeded`, `session.compaction.started` | `session.idle` event, `experimental.session.compacting` |
+| session id in shells | `OPENCODE_SESSION_ID`, set by opencode | `OPENCODE_SESSION_ID`, set by the plugin's `shell.env` hook |
+
+The brief is fetched once per session and process, then reused, so the system prompt
+stays the same from call to call. Because it is never written into the session, a
+compaction cannot drop it. A session that already has history when opencode starts gets
+its brief logged with `source: reload`. Subagent sessions, which have a parent, get no
+brief and no note.
+
+opencode keeps its transcripts in its own database, so kvault does not read them. The
+plugin reads the session's messages through opencode's API and pipes them to
+`kvault hook stop --harness opencode`. It sends at most 400 messages: the first prompt
+and the latest ones. Each message's text is cut to 8,000 characters, and only the tool
+arguments kvault reads (paths, commands, patch text) are sent. Files named in a patch
+(`apply_patch`, `patch`) count as edited.
+
 ### Query log
 
 `~/.local/state/kvault/queries.jsonl` (`KVAULT_QUERY_LOG` overrides; beside the index when
@@ -375,8 +423,8 @@ kvault status                                version, roots, counts, absent root
 kvault update-check [--quiet]                ask crates.io now for a newer release
 kvault report [--since 7d] [--json|--full]   what the query log says about a period
 kvault bench <queries.jsonl> [--baseline]    retrieval quality over a query file
-kvault setup pi [--uninstall] [--force]      install the pi extension and the skill
-kvault hook session-start|stop|pre-compact   agent hook entry points (--harness pi takes flags)
+kvault setup pi|opencode [--uninstall]       install the pi extension or opencode plugin, and the skill
+kvault hook session-start|stop|pre-compact   agent hook entry points (--harness claude|pi|opencode)
 kvault links / serve                         not built yet (exit 3)
 ```
 

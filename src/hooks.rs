@@ -32,8 +32,9 @@ use crate::querylog;
 use crate::store::Store;
 use crate::update;
 
-/// Most stdin bytes a hook reads; Claude Code sends a few hundred.
-const STDIN_MAX: u64 = 1 << 20;
+/// Most stdin bytes a hook reads. Claude Code sends a few hundred; the
+/// opencode plugin sends the session's messages, capped below this.
+const STDIN_MAX: u64 = 4 << 20;
 
 /// The fields of a hook's input kvault uses; the rest are ignored.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -54,6 +55,11 @@ pub struct HookInput {
     /// The version of the adapter that called the hook, when it is not
     /// Claude Code's plugin.
     pub adapter_version: Option<String>,
+    /// Stop and `PreCompact`, from adapters of harnesses that keep no
+    /// transcript file kvault can read (opencode): the session's messages.
+    pub messages: Option<Vec<capture::Message>>,
+    /// `messages` leaves out part of the session's middle.
+    pub partial: bool,
 }
 
 impl HookInput {
@@ -125,7 +131,7 @@ pub fn run(event: HookEvent, args: &HookArgs) -> String {
 /// terminal, where a read would wait for a key press.
 fn read_input(args: &HookArgs) -> Result<HookInput> {
     let mut input = match args.harness {
-        Harness::Claude => read_stdin()?,
+        Harness::Claude | Harness::Opencode => read_stdin()?,
         Harness::Pi => HookInput::default(),
     };
     input.apply(args);
@@ -242,7 +248,9 @@ pub fn respond(harness: Harness, brief: Option<&str>, notices: &[String]) -> Val
             brief.map_or_else(|| json!({}), session_start_output),
             notices,
         ),
-        Harness::Pi => json!({ "context": brief.unwrap_or_default(), "notices": notices }),
+        Harness::Pi | Harness::Opencode => {
+            json!({ "context": brief.unwrap_or_default(), "notices": notices })
+        }
     }
 }
 
@@ -258,7 +266,7 @@ fn upgrade_notices(config: &Config, input: &HookInput) -> Vec<String> {
     let mismatch = match input.harness {
         Harness::Claude => std::env::var_os("CLAUDE_PLUGIN_ROOT")
             .and_then(|root| update::plugin_notice(Path::new(&root))),
-        harness @ Harness::Pi => input
+        harness @ (Harness::Pi | Harness::Opencode) => input
             .adapter_version
             .as_deref()
             .and_then(|v| update::adapter_notice(harness, v)),
@@ -316,11 +324,27 @@ fn capture_session(
     }
     if config.query_log.enabled
         && let Some(log_path) = Config::query_log_path()
-        && let Some(transcript) = input.transcript_path.as_deref().filter(|p| p.is_file())
-        && let Err(e) = capture::scan_transcript(transcript, input.harness)
+        && has_transcript(input)
+        && let Err(e) = capture::read_transcript(&capture_input(input, cwd))
             .and_then(|scan| querylog::mark_used(&log_path, &input.session_id, Some(cwd), &scan))
     {
         log(event, &format!("query log: {e:#}"));
+    }
+}
+
+fn has_transcript(input: &HookInput) -> bool {
+    input.messages.is_some() || input.transcript_path.as_deref().is_some_and(Path::is_file)
+}
+
+fn capture_input<'a>(input: &'a HookInput, cwd: &'a Path) -> CaptureInput<'a> {
+    CaptureInput {
+        harness: input.harness,
+        session_id: &input.session_id,
+        cwd,
+        transcript_path: input.transcript_path.as_deref(),
+        messages: input.messages.as_deref(),
+        partial: input.partial,
+        last_assistant_message: input.last_assistant_message.as_deref(),
     }
 }
 
@@ -330,17 +354,7 @@ fn write_session_note(
     input: &HookInput,
     cwd: &Path,
 ) -> Result<()> {
-    let written = capture::run(
-        config,
-        store,
-        &CaptureInput {
-            harness: input.harness,
-            session_id: &input.session_id,
-            cwd,
-            transcript_path: input.transcript_path.as_deref(),
-            last_assistant_message: input.last_assistant_message.as_deref(),
-        },
-    )?;
+    let written = capture::run(config, store, &capture_input(input, cwd))?;
     if let Some(path) = written {
         index::reindex_root_containing(config, store, &path)?;
     }

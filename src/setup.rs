@@ -24,6 +24,7 @@ pub const MARKER: &str = "kvault-managed";
 const VERSION_SLOT: &str = "__KVAULT_VERSION__";
 
 const PI_EXTENSION: &str = include_str!("../integrations/pi/kvault.ts");
+const OPENCODE_PLUGIN: &str = include_str!("../integrations/opencode/kvault.ts");
 const SKILL: &str = include_str!("../skills/kvault/SKILL.md");
 
 /// What `setup` writes for a harness, and where.
@@ -66,7 +67,30 @@ pub fn plan(harness: Harness, home: &Path) -> Result<Install> {
                 ],
             })
         }
+        Harness::Opencode => Ok(Install {
+            files: vec![
+                (
+                    opencode_config_dir(home).join("plugins/kvault.ts"),
+                    OPENCODE_PLUGIN.replace(VERSION_SLOT, version),
+                ),
+                skill,
+            ],
+        }),
     }
+}
+
+/// opencode's global config directory: `OPENCODE_CONFIG_DIR`, else
+/// `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`, on every platform.
+fn opencode_config_dir(home: &Path) -> PathBuf {
+    let env = |var| std::env::var_os(var).filter(|v| !v.is_empty());
+    env("OPENCODE_CONFIG_DIR").map_or_else(
+        || {
+            env("XDG_CONFIG_HOME")
+                .map_or_else(|| home.join(".config"), PathBuf::from)
+                .join("opencode")
+        },
+        PathBuf::from,
+    )
 }
 
 /// The skill with a `metadata` entry naming who wrote it and from which
@@ -151,11 +175,13 @@ mod tests {
     #[test]
     fn written_files_carry_the_marker_and_version() {
         let home = tempfile::tempdir().unwrap();
-        let plan = plan(Harness::Pi, home.path()).unwrap();
-        for (path, text) in &plan.files {
-            assert!(text.contains(MARKER), "{}", path.display());
-            assert!(text.contains(update::current()), "{}", path.display());
-            assert!(!text.contains(VERSION_SLOT), "{}", path.display());
+        for harness in [Harness::Pi, Harness::Opencode] {
+            let plan = plan(harness, home.path()).unwrap();
+            for (path, text) in &plan.files {
+                assert!(text.contains(MARKER), "{}", path.display());
+                assert!(text.contains(update::current()), "{}", path.display());
+                assert!(!text.contains(VERSION_SLOT), "{}", path.display());
+            }
         }
     }
 

@@ -29,10 +29,11 @@ use crate::error::Result;
 /// runs, which is what ties a query to the transcript that used it, with
 /// the harness each one means. `KVAULT_SESSION_ID` is for adapters of
 /// agents that set none of their own.
-pub const SESSION_ENVS: [(&str, Option<&str>); 3] = [
+pub const SESSION_ENVS: [(&str, Option<&str>); 4] = [
     ("KVAULT_SESSION_ID", None),
     ("CLAUDE_CODE_SESSION_ID", Some("claude")),
     ("PI_SESSION_ID", Some("pi")),
+    ("OPENCODE_SESSION_ID", Some("opencode")),
 ];
 
 /// The session the current process runs in, and its harness when known.

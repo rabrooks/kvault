@@ -264,8 +264,8 @@ pub struct SetupArgs {
 }
 
 /// Hook input given as flags, by harnesses whose adapters cannot write to
-/// the hook's stdin. With `--harness claude` stdin is read as well and a
-/// flag overrides the field it names.
+/// the hook's stdin (pi). Claude Code and opencode send `JSON` on stdin, and
+/// a flag overrides the field it names.
 #[derive(Debug, Clone, Default, Args)]
 pub struct HookArgs {
     /// The agent calling the hook
@@ -295,6 +295,8 @@ pub enum Harness {
     Claude,
     /// The pi coding agent
     Pi,
+    /// opencode, V1 and V2
+    Opencode,
 }
 
 impl Harness {
@@ -303,6 +305,7 @@ impl Harness {
         match self {
             Self::Claude => "claude",
             Self::Pi => "pi",
+            Self::Opencode => "opencode",
         }
     }
 }
