@@ -1,6 +1,7 @@
-//! Claude Code hook entry points: `kvault hook session-start|stop|pre-compact`.
+//! Agent hook entry points: `kvault hook session-start|stop|pre-compact`.
 //!
-//! Contract: read `JSON` on stdin, print `JSON` on stdout, always exit 0. On
+//! Contract: read the input (Claude Code's `JSON` on stdin, or flags from
+//! another harness's adapter), print `JSON` on stdout, always exit 0. On
 //! any failure print `{}` and append one line to the hook log so a week of
 //! daily use can be audited. `SessionStart` output stays under Claude Code's
 //! 10,000-character cap because the brief caps itself at
@@ -8,6 +9,10 @@
 //! finish in milliseconds. `SessionStart` also carries upgrade notices from
 //! [`crate::update`] in `systemMessage`, which the user sees and the model
 //! does not; no hook waits on the network.
+//!
+//! Claude Code gets its own response shape. Every other harness gets
+//! `{"context": "<brief>", "notices": [...]}` from `SessionStart` and its
+//! adapter decides how to put the brief in front of the model.
 
 use std::io::{Read, Write as _};
 use std::path::Path;
@@ -18,7 +23,7 @@ use serde_json::{Value, json};
 
 use crate::brief::{self, BriefOptions};
 use crate::capture::{self, CaptureInput};
-use crate::cli::HookEvent;
+use crate::cli::{Harness, HookArgs, HookEvent};
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::index::{self, IndexOptions};
@@ -30,18 +35,47 @@ use crate::update;
 /// Most stdin bytes a hook reads; Claude Code sends a few hundred.
 const STDIN_MAX: u64 = 1 << 20;
 
-/// The fields of Claude Code's hook input kvault uses; the rest are ignored.
+/// The fields of a hook's input kvault uses; the rest are ignored.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct HookInput {
+    /// Never read from stdin: it comes from `--harness`.
+    #[serde(skip)]
+    pub harness: Harness,
     pub session_id: String,
     pub transcript_path: Option<std::path::PathBuf>,
     pub cwd: Option<std::path::PathBuf>,
     pub hook_event_name: Option<String>,
-    /// `SessionStart` only: `startup`, `resume`, `clear`, `compact`, `fork`.
+    /// `SessionStart` only: `startup`, `resume`, `clear`, `compact`, `fork`
+    /// (Claude Code); `startup`, `new`, `reload`, `compact` (pi).
     pub source: Option<String>,
     /// `Stop` only: the assistant's final text for the turn.
     pub last_assistant_message: Option<String>,
+    /// The version of the adapter that called the hook, when it is not
+    /// Claude Code's plugin.
+    pub adapter_version: Option<String>,
+}
+
+impl HookInput {
+    /// Overlay the fields given as flags.
+    fn apply(&mut self, args: &HookArgs) {
+        self.harness = args.harness;
+        if let Some(v) = &args.session_id {
+            v.clone_into(&mut self.session_id);
+        }
+        if let Some(v) = &args.cwd {
+            self.cwd = Some(v.clone());
+        }
+        if let Some(v) = &args.source {
+            self.source = Some(v.clone());
+        }
+        if let Some(v) = &args.transcript {
+            self.transcript_path = Some(v.clone());
+        }
+        if let Some(v) = &args.adapter_version {
+            self.adapter_version = Some(v.clone());
+        }
+    }
 }
 
 impl HookEvent {
@@ -62,11 +96,12 @@ impl HookEvent {
 /// no brief at all, where a slightly stale one was there for the reading.
 const SESSION_START_BUSY_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Run a hook end to end, stdin to the string to print. Never fails: an
+/// Run a hook end to end, input to the string to print. Never fails: an
 /// error, or a panic, is logged and `{}` returned.
 #[must_use]
-pub fn run(event: HookEvent) -> String {
-    let outcome = std::panic::catch_unwind(|| read_input().and_then(|input| handle(event, &input)));
+pub fn run(event: HookEvent, args: &HookArgs) -> String {
+    let outcome =
+        std::panic::catch_unwind(|| read_input(args).and_then(|input| handle(event, &input)));
     match outcome {
         Ok(Ok(v)) => v.to_string(),
         Ok(Err(e)) => {
@@ -85,7 +120,19 @@ pub fn run(event: HookEvent) -> String {
     }
 }
 
-fn read_input() -> Result<HookInput> {
+/// Claude Code writes its input to stdin. Other harnesses pass flags, and
+/// their stdin is left alone: an adapter's child may inherit the agent's
+/// terminal, where a read would wait for a key press.
+fn read_input(args: &HookArgs) -> Result<HookInput> {
+    let mut input = match args.harness {
+        Harness::Claude => read_stdin()?,
+        Harness::Pi => HookInput::default(),
+    };
+    input.apply(args);
+    Ok(input)
+}
+
+fn read_stdin() -> Result<HookInput> {
     let mut buf = String::new();
     std::io::stdin()
         .lock()
@@ -130,9 +177,9 @@ fn session_start(
     // A resumed or forked session already has its context; re-injecting
     // would only break the cached prompt prefix.
     if matches!(input.source.as_deref(), Some("resume" | "fork")) {
-        return Ok(json!({}));
+        return Ok(respond(input.harness, None, &[]));
     }
-    let notices = upgrade_notices(config);
+    let notices = upgrade_notices(config, input);
     store.conn().busy_timeout(SESSION_START_BUSY_TIMEOUT)?;
     if !config.effective_roots().is_empty()
         && let Err(e) = index::run(
@@ -156,7 +203,7 @@ fn session_start(
         },
     )?;
     if brief.text.trim().is_empty() {
-        return Ok(with_notices(json!({}), &notices));
+        return Ok(respond(input.harness, None, &notices));
     }
     let counts = store.counts()?;
     querylog::record_brief(
@@ -165,6 +212,7 @@ fn session_start(
             at: jiff::Timestamp::now().to_string(),
             version: querylog::version(),
             session: input.session_id.clone(),
+            harness: Some(input.harness.as_str().to_owned()),
             source: input.source.clone(),
             project: brief.project,
             cwd: Some(cwd.to_path_buf()),
@@ -183,17 +231,39 @@ fn session_start(
                 .collect(),
         },
     );
-    Ok(with_notices(session_start_output(&brief.text), &notices))
+    Ok(respond(input.harness, Some(&brief.text), &notices))
 }
 
-/// Upgrade notices for this session: the plugin newer than the binary
-/// (read from `CLAUDE_PLUGIN_ROOT`, set for plugin hooks), else a newer
-/// release from the cached check. Starts the background refresh when the
-/// cached answer is a day old.
-fn upgrade_notices(config: &Config) -> Vec<String> {
-    let plugin = std::env::var_os("CLAUDE_PLUGIN_ROOT")
-        .and_then(|root| update::plugin_notice(Path::new(&root)));
-    let mut notices: Vec<String> = plugin.into_iter().collect();
+/// The `SessionStart` response for `harness`.
+#[must_use]
+pub fn respond(harness: Harness, brief: Option<&str>, notices: &[String]) -> Value {
+    match harness {
+        Harness::Claude => with_notices(
+            brief.map_or_else(|| json!({}), session_start_output),
+            notices,
+        ),
+        Harness::Pi => json!({ "context": brief.unwrap_or_default(), "notices": notices }),
+    }
+}
+
+/// Upgrade notices for this session: the integration and the binary out of
+/// step, else a newer release from the cached check. Starts the background
+/// refresh when the cached answer is a day old.
+///
+/// Claude Code's plugin updates on its own, so the plugin can get ahead of
+/// the binary (read from `CLAUDE_PLUGIN_ROOT`, set for plugin hooks). An
+/// adapter written by `kvault setup` changes only when `setup` runs again,
+/// so it falls behind the binary instead.
+fn upgrade_notices(config: &Config, input: &HookInput) -> Vec<String> {
+    let mismatch = match input.harness {
+        Harness::Claude => std::env::var_os("CLAUDE_PLUGIN_ROOT")
+            .and_then(|root| update::plugin_notice(Path::new(&root))),
+        harness @ Harness::Pi => input
+            .adapter_version
+            .as_deref()
+            .and_then(|v| update::adapter_notice(harness, v)),
+    };
+    let mut notices: Vec<String> = mismatch.into_iter().collect();
     if update::enabled(config)
         && let Some(path) = update::cache_path()
     {
@@ -247,7 +317,7 @@ fn capture_session(
     if config.query_log.enabled
         && let Some(log_path) = Config::query_log_path()
         && let Some(transcript) = input.transcript_path.as_deref().filter(|p| p.is_file())
-        && let Err(e) = capture::scan_transcript(transcript)
+        && let Err(e) = capture::scan_transcript(transcript, input.harness)
             .and_then(|scan| querylog::mark_used(&log_path, &input.session_id, Some(cwd), &scan))
     {
         log(event, &format!("query log: {e:#}"));
@@ -264,6 +334,7 @@ fn write_session_note(
         config,
         store,
         &CaptureInput {
+            harness: input.harness,
             session_id: &input.session_id,
             cwd,
             transcript_path: input.transcript_path.as_deref(),

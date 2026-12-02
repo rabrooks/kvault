@@ -24,7 +24,8 @@
 //! | [`brief`] | session-start context block for a working directory |
 //! | [`add`] | write a note into a root and index it |
 //! | [`capture`] | session-note writer used by Stop/`PreCompact` hooks |
-//! | [`hooks`] | Claude Code hook entry points |
+//! | [`hooks`] | agent hook entry points |
+//! | [`setup`] | install the adapter and skill into other agents |
 //! | [`report`] | summary of the query log for a period |
 //! | [`querylog`] | local record of searches and which results were used |
 //! | [`update`] | plugin/binary mismatch and new-release notices |
@@ -49,6 +50,7 @@ pub mod render;
 pub mod report;
 pub mod roots;
 pub mod search;
+pub mod setup;
 pub mod store;
 pub mod update;
 

@@ -144,11 +144,16 @@ pub enum Command {
         #[arg(long, short)]
         verbose: bool,
     },
-    /// Claude Code hook entry points (stdin `JSON` → stdout `JSON`, always exit 0)
+    /// Agent hook entry points (`JSON` out, always exit 0). Claude Code sends
+    /// its input as `JSON` on stdin; other harnesses pass it as flags
     Hook {
         #[arg(value_enum)]
         event: HookEvent,
+        #[command(flatten)]
+        args: HookArgs,
     },
+    /// Install kvault's extension and skill into another coding agent
+    Setup(SetupArgs),
     /// Ask crates.io now whether a newer kvault release exists
     UpdateCheck {
         /// Print nothing (how the `SessionStart` hook runs it)
@@ -244,6 +249,62 @@ pub enum SearchFormat {
 pub enum RecallFormat {
     Md,
     Json,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SetupArgs {
+    #[arg(value_enum)]
+    pub harness: Harness,
+    /// Remove what `setup` installed instead
+    #[arg(long)]
+    pub uninstall: bool,
+    /// Replace or remove files that `setup` did not write
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// Hook input given as flags, by harnesses whose adapters cannot write to
+/// the hook's stdin. With `--harness claude` stdin is read as well and a
+/// flag overrides the field it names.
+#[derive(Debug, Clone, Default, Args)]
+pub struct HookArgs {
+    /// The agent calling the hook
+    #[arg(long, value_enum, default_value_t = Harness::Claude)]
+    pub harness: Harness,
+    #[arg(long)]
+    pub session_id: Option<String>,
+    #[arg(long)]
+    pub cwd: Option<std::path::PathBuf>,
+    /// Why the session started: `startup`, `new`, `clear`, `compact`,
+    /// `resume`, `fork`
+    #[arg(long)]
+    pub source: Option<String>,
+    /// The session's transcript file
+    #[arg(long)]
+    pub transcript: Option<std::path::PathBuf>,
+    /// Version of the adapter calling the hook, for the upgrade notice
+    #[arg(long)]
+    pub adapter_version: Option<String>,
+}
+
+/// A coding agent kvault integrates with.
+#[derive(Debug, Clone, Copy, Default, ValueEnum, PartialEq, Eq, Hash)]
+pub enum Harness {
+    /// Claude Code
+    #[default]
+    Claude,
+    /// The pi coding agent
+    Pi,
+}
+
+impl Harness {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Pi => "pi",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]

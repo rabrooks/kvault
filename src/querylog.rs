@@ -25,9 +25,26 @@ use crate::capture::{Action, ActionKind, Transcript};
 use crate::config::Config;
 use crate::error::Result;
 
-/// Environment variable Claude Code sets to the session id in the shells it
-/// runs, which is what ties a query to the transcript that used it.
-pub const SESSION_ENV: &str = "CLAUDE_CODE_SESSION_ID";
+/// Environment variables that carry the session id into the shells an agent
+/// runs, which is what ties a query to the transcript that used it, with
+/// the harness each one means. `KVAULT_SESSION_ID` is for adapters of
+/// agents that set none of their own.
+pub const SESSION_ENVS: [(&str, Option<&str>); 3] = [
+    ("KVAULT_SESSION_ID", None),
+    ("CLAUDE_CODE_SESSION_ID", Some("claude")),
+    ("PI_SESSION_ID", Some("pi")),
+];
+
+/// The session the current process runs in, and its harness when known.
+#[must_use]
+pub fn session_from_env() -> Option<(String, Option<&'static str>)> {
+    SESSION_ENVS.iter().find_map(|&(var, harness)| {
+        std::env::var(var)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|s| (s, harness))
+    })
+}
 
 /// Results recorded per query; ranks past this are one-line references.
 pub const MAX_HITS: usize = 20;
@@ -83,6 +100,9 @@ pub struct BriefEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     pub session: String,
+    /// The agent that asked for the brief; absent in logs older than 0.4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
     /// `startup`, `clear` or `compact`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
@@ -129,9 +149,12 @@ pub struct QueryEvent {
     pub budget: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
-    /// Absent when the command was not run from a Claude Code session.
+    /// Absent when the command was not run from an agent's session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// The agent whose session ran the command, when its variable says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
     /// Hits found, which may exceed the hits listed.
     pub total: usize,
     /// `recall` only: the reply was a weak match, references only.
@@ -216,6 +239,7 @@ pub fn record(config: &Config, q: NewQuery<'_>) {
     let coverage_pct = q
         .coverage
         .map(|c| (c.clamp(0.0, 1.0) * 100.0).round() as u32);
+    let (session, harness) = session_from_env().unzip();
     let event = Event::Query(QueryEvent {
         at: jiff::Timestamp::now().to_string(),
         version: version(),
@@ -224,7 +248,8 @@ pub fn record(config: &Config, q: NewQuery<'_>) {
         project: q.project.map(str::to_owned),
         budget: q.budget,
         cwd: std::env::current_dir().ok(),
-        session: std::env::var(SESSION_ENV).ok().filter(|s| !s.is_empty()),
+        session,
+        harness: harness.flatten().map(str::to_owned),
         total: q.total,
         weak: q.weak,
         coverage_pct,
@@ -468,6 +493,7 @@ mod tests {
             budget: Some(1500),
             cwd: Some(PathBuf::from("/work/app")),
             session: Some(session.to_owned()),
+            harness: Some("claude".to_owned()),
             total: 2,
             weak: false,
             coverage_pct: Some(80),
@@ -611,6 +637,7 @@ mod tests {
             at: "2026-11-20T10:00:00Z".to_owned(),
             version: version(),
             session: "s1".to_owned(),
+            harness: Some("claude".to_owned()),
             source: Some("startup".to_owned()),
             project: Some("app".to_owned()),
             cwd: Some(PathBuf::from("/work/app")),

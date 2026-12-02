@@ -1,5 +1,7 @@
 //! Session-note writer used by the Stop and `PreCompact` hooks. Makes no LLM
-//! calls.
+//! calls. Reads Claude Code and pi transcripts; both are `JSON` lines with
+//! the same idea of user prompts, assistant text and tool calls, in
+//! different records.
 //!
 //! One note per session, rewritten on every Stop so a compaction never loses
 //! it: frontmatter (session, project, files touched), the first prompt, the
@@ -17,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::brief;
+use crate::cli::Harness;
 use crate::config::{Config, GLOBAL_SESSIONS_DIR, expand_tilde};
 use crate::error::{Error, Result};
 use crate::pack;
@@ -42,6 +45,8 @@ pub const SESSION_TAG: &str = "session";
 const TITLE_CHARS: usize = 80;
 
 pub struct CaptureInput<'a> {
+    /// Says how to read the transcript.
+    pub harness: Harness,
     pub session_id: &'a str,
     pub cwd: &'a Path,
     pub transcript_path: Option<&'a Path>,
@@ -66,6 +71,9 @@ pub struct Transcript {
     /// The middle of the transcript was not read: `files` and `actions`
     /// cover the end of the session only.
     pub partial: bool,
+    /// The working directory the transcript records, which relative tool
+    /// paths are resolved against (pi's tools take paths relative to it).
+    pub cwd: Option<String>,
 }
 
 /// One thing the assistant did, kept so the query log can tell which search
@@ -111,7 +119,7 @@ pub fn run(config: &Config, store: &Store, input: &CaptureInput<'_>) -> Result<O
             .map(|n| n.to_string_lossy().into_owned())
     });
     let transcript = match input.transcript_path {
-        Some(p) if p.is_file() => scan_transcript(p)?,
+        Some(p) if p.is_file() => scan_transcript(p, input.harness)?,
         _ => Transcript::default(),
     };
     let last = input
@@ -171,13 +179,29 @@ fn files_in_note(path: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// First eight characters of the session id, keeping only filename-safe ones.
+/// Eight filename-safe characters of the session id that tell sessions
+/// apart: the first eight, except for a version 7 UUID (pi's ids), which starts
+/// with a timestamp shared by every session begun in the same minute or so,
+/// and gets its last eight.
 #[must_use]
 pub fn short_session(id: &str) -> String {
-    id.chars()
-        .filter(char::is_ascii_alphanumeric)
-        .take(8)
-        .collect()
+    let safe = id.chars().filter(char::is_ascii_alphanumeric);
+    if is_uuid_v7(id) {
+        let all: Vec<char> = safe.collect();
+        all[all.len().saturating_sub(8)..].iter().collect()
+    } else {
+        safe.take(8).collect()
+    }
+}
+
+fn is_uuid_v7(id: &str) -> bool {
+    let b = id.as_bytes();
+    b.len() == 36
+        && [8, 13, 18, 23].iter().all(|&i| b[i] == b'-')
+        && b[14] == b'7'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| [8, 13, 18, 23].contains(&i) || c.is_ascii_hexdigit())
 }
 
 /// The directory a working directory's session notes belong to: the nearest
@@ -332,7 +356,7 @@ fn relative_to(path: &str, dir: &Path) -> String {
         .map_or_else(|_| path.to_owned(), |p| p.to_string_lossy().into_owned())
 }
 
-/// Scan a Claude Code transcript (`JSON` lines). Reads the head and the
+/// Scan a transcript (`JSON` lines) written by `harness`. Reads the head and the
 /// tail, up to their ceilings; the gap, if any, costs an exact prompt count
 /// and the files touched in the middle (see [`Transcript::partial`]).
 ///
@@ -341,9 +365,17 @@ fn relative_to(path: &str, dir: &Path) -> String {
 /// the first prompt name the note, so they must not depend on where the
 /// tail happens to begin.
 ///
+/// A pi session file is a tree: going back to an earlier message starts a
+/// branch in the same file. Records are read in file order, as Claude Code's
+/// are, so prompts and files from an abandoned branch count too.
+///
 /// # Errors
 /// Returns an error if the file cannot be read.
-pub fn scan_transcript(path: &Path) -> Result<Transcript> {
+pub fn scan_transcript(path: &Path, harness: Harness) -> Result<Transcript> {
+    let scan = match harness {
+        Harness::Claude => scan_line,
+        Harness::Pi => scan_pi_line,
+    };
     let file = File::open(path)?;
     let len = file.metadata()?.len();
     let whole = len <= TRANSCRIPT_HEAD + TRANSCRIPT_TAIL;
@@ -369,7 +401,7 @@ pub fn scan_transcript(path: &Path) -> Result<Transcript> {
         }
         pos += read as u64;
         // A record cut by the limit never parses.
-        scan_line(&String::from_utf8_lossy(&line), &mut t);
+        scan(&String::from_utf8_lossy(&line), &mut t);
     }
     if pos < len {
         let start = pos.max(len.saturating_sub(TRANSCRIPT_TAIL));
@@ -383,7 +415,7 @@ pub fn scan_transcript(path: &Path) -> Result<Transcript> {
             .lines()
             .skip(usize::from(t.partial))
         {
-            scan_line(line, &mut t);
+            scan(line, &mut t);
         }
     }
     Ok(t)
@@ -410,7 +442,7 @@ struct Message {
     content: Value,
 }
 
-/// Fold one transcript line into the scan. Lines that cannot be user or
+/// Fold one Claude Code transcript line into the scan. Lines that cannot be user or
 /// assistant records are skipped on a substring check, which is far cheaper
 /// than parsing them; a false positive is parsed and then ignored by type.
 pub fn scan_line(line: &str, t: &mut Transcript) {
@@ -445,23 +477,108 @@ pub fn scan_line(line: &str, t: &mut Transcript) {
         }
         "assistant" => {
             if let Value::Array(blocks) = &msg.content {
-                for b in blocks {
-                    if b["type"] == "tool_use" {
-                        record_tool(b, rec.timestamp.as_deref(), t);
-                    }
-                }
-                let text = text_blocks(blocks);
-                if !text.trim().is_empty() {
-                    t.actions.push(Action {
-                        at: rec.timestamp.clone(),
-                        kind: ActionKind::Said,
-                        text: text.clone(),
-                    });
-                    t.last_assistant = Some(text);
-                }
+                assistant_blocks(blocks, "tool_use", "input", rec.timestamp.as_deref(), t);
             }
         }
         _ => {}
+    }
+}
+
+/// The parts of a pi session record kvault reads: `message` entries. The
+/// header, model changes, compactions and extensions' own messages (the
+/// kvault brief among them) are skipped.
+#[derive(Deserialize)]
+struct PiRecord {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    timestamp: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    message: Option<PiMessage>,
+}
+
+#[derive(Deserialize)]
+struct PiMessage {
+    role: String,
+    #[serde(default)]
+    content: Value,
+}
+
+/// Fold one pi session line into the scan. As with [`scan_line`], a
+/// substring check skips records that cannot matter before parsing.
+pub fn scan_pi_line(line: &str, t: &mut Transcript) {
+    let header = t.cwd.is_none() && line.contains("\"type\":\"session\"");
+    if !header && !line.contains("\"type\":\"message\"") {
+        return;
+    }
+    let Ok(rec) = serde_json::from_str::<PiRecord>(line) else {
+        return;
+    };
+    if rec.kind == "session" {
+        t.cwd = rec.cwd;
+        return;
+    }
+    let Some(msg) = rec.message.filter(|_| rec.kind == "message") else {
+        return;
+    };
+    match msg.role.as_str() {
+        "user" => {
+            if t.started.is_none() {
+                t.started.clone_from(&rec.timestamp);
+            }
+            let text = match &msg.content {
+                Value::String(s) => s.clone(),
+                Value::Array(blocks) => text_blocks(blocks),
+                _ => String::new(),
+            };
+            if is_prompt(&text) && !is_pi_command(&text) {
+                t.prompts += 1;
+                if t.first_prompt.is_none() {
+                    t.first_prompt = Some(text);
+                }
+            }
+        }
+        "assistant" => {
+            if let Value::Array(blocks) = &msg.content {
+                assistant_blocks(blocks, "toolCall", "arguments", rec.timestamp.as_deref(), t);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A bare `/command` with no other words is an instruction to pi, not a prompt.
+fn is_pi_command(s: &str) -> bool {
+    let s = s.trim();
+    s.starts_with('/') && !s.contains(char::is_whitespace)
+}
+
+/// Record an assistant message's tool calls, found as `tool_type` blocks
+/// with their arguments under `args_key`, then its text.
+fn assistant_blocks(
+    blocks: &[Value],
+    tool_type: &str,
+    args_key: &str,
+    at: Option<&str>,
+    t: &mut Transcript,
+) {
+    for b in blocks {
+        if b["type"] == tool_type
+            && let Some(name) = b["name"].as_str()
+        {
+            record_tool(name, &b[args_key], at, t);
+        }
+    }
+    let text = text_blocks(blocks);
+    if !text.trim().is_empty() {
+        t.actions.push(Action {
+            at: at.map(str::to_owned),
+            kind: ActionKind::Said,
+            text: text.clone(),
+        });
+        t.last_assistant = Some(text);
     }
 }
 
@@ -480,8 +597,11 @@ fn is_prompt(s: &str) -> bool {
     !s.is_empty() && !s.starts_with("<command-") && !s.starts_with("<local-command")
 }
 
-fn record_tool(b: &Value, at: Option<&str>, t: &mut Transcript) {
-    let input = &b["input"];
+/// Record one tool call. Tool names are matched without regard to case, so
+/// one table serves Claude Code (`Read`, `file_path`) and pi (`read`,
+/// `path`).
+fn record_tool(name: &str, input: &Value, at: Option<&str>, t: &mut Transcript) {
+    let name = name.to_ascii_lowercase();
     let mut act = |kind, text: &str| {
         t.actions.push(Action {
             at: at.map(str::to_owned),
@@ -489,23 +609,31 @@ fn record_tool(b: &Value, at: Option<&str>, t: &mut Transcript) {
             text: text.to_owned(),
         });
     };
-    if b["name"] == "Bash" {
+    if name == "bash" {
         if let Some(cmd) = input["command"].as_str() {
             act(ActionKind::Shell, cmd);
         }
         return;
     }
-    let (path, edit) = match b["name"].as_str() {
-        Some("Edit" | "Write" | "MultiEdit") => (input["file_path"].as_str(), true),
-        Some("NotebookEdit") => (input["notebook_path"].as_str(), true),
-        Some("Read") => (input["file_path"].as_str(), false),
+    let edit = match name.as_str() {
+        "edit" | "write" | "multiedit" | "notebookedit" => true,
+        "read" => false,
         _ => return,
     };
-    let Some(path) = path else {
+    let Some(path) = ["file_path", "notebook_path", "path"]
+        .iter()
+        .find_map(|k| input[*k].as_str())
+    else {
         return;
     };
-    act(ActionKind::File, path);
-    let touch = t.files.entry(path.to_owned()).or_default();
+    let path = match &t.cwd {
+        Some(cwd) if Path::new(path).is_relative() => {
+            Path::new(cwd).join(path).to_string_lossy().into_owned()
+        }
+        _ => path.to_owned(),
+    };
+    act(ActionKind::File, &path);
+    let touch = t.files.entry(path).or_default();
     if edit {
         touch.edits += 1;
     } else {
@@ -678,8 +806,12 @@ fn is_secret_token(w: &str) -> bool {
         || (w.starts_with("sk-") && w.len() >= 20)
 }
 
+/// Write through a temporary file named for this process: two hooks of one
+/// session can run at once (pi's turn end and shutdown, Claude Code's
+/// asynchronous Stop and `PreCompact`), and a shared temporary file would
+/// be renamed away under one of them.
 fn write_atomic(path: &Path, text: &str) -> Result<()> {
-    let tmp = path.with_extension("md.tmp");
+    let tmp = path.with_extension(format!("md.{}.tmp", std::process::id()));
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -948,7 +1080,7 @@ mod tests {
             ));
             text.push('\n');
             std::fs::write(&path, &text).unwrap();
-            scans.push(scan_transcript(&path).unwrap());
+            scans.push(scan_transcript(&path, Harness::Claude).unwrap());
         }
         for t in &scans {
             assert!(t.partial);
@@ -984,7 +1116,7 @@ mod tests {
         ]
         .join("\n");
         std::fs::write(&path, text).unwrap();
-        let t = scan_transcript(&path).unwrap();
+        let t = scan_transcript(&path, Harness::Claude).unwrap();
         assert!(!t.partial);
         assert_eq!(t.first_prompt.as_deref(), Some("Fix it"));
         assert!(t.files.contains_key("/p/a.rs"));
@@ -1035,6 +1167,20 @@ mod tests {
         assert_eq!(short_session("da5fb1ee-d800-4ba5"), "da5fb1ee");
         assert_eq!(short_session("../x"), "x");
         assert_eq!(short_session(""), "");
+    }
+
+    #[test]
+    fn uuid_v7_sessions_are_told_apart_by_their_tail() {
+        // pi ids begun the same minute share their first eight characters.
+        let a = short_session("019ad6f2-7c3e-7b4a-9d1e-5f0c2a8b4e61");
+        let b = short_session("019ad6f2-81aa-7c01-8a2b-0e9d7c6b5a43");
+        assert_eq!(a, "2a8b4e61");
+        assert_eq!(b, "7c6b5a43");
+        // Claude Code's v4 ids keep the names their notes already have.
+        assert_eq!(
+            short_session("da5fb1ee-d800-4ba5-9c1e-0123456789ab"),
+            "da5fb1ee"
+        );
     }
 
     #[test]
