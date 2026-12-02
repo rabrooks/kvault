@@ -66,12 +66,13 @@ export default function kvault(pi: ExtensionAPI) {
 
 	pi.on("session_start", async (event, ctx) => {
 		pending = undefined;
-		const branch = ctx.sessionManager.getBranch();
-		// A resumed or forked session already has its context, and a reload of a
-		// session that has started keeps it.
+		// A resumed or forked session already has its context.
 		if (event.reason === "resume" || event.reason === "fork") return;
-		if (event.reason === "reload" && branch.some(isUserMessage)) return;
-		if (briefInContext(branch)) return;
+		// A reload keeps the session, and with it any brief still in context. One
+		// a compaction summarised away (the reload drops the re-fetched one that
+		// was waiting for the next prompt), or one never given because kvault was
+		// installed mid-session, is fetched now.
+		if (briefInContext(ctx.sessionManager.getBranch())) return;
 		// Fetched now, awaited at the first prompt, so pi starts without waiting.
 		pending = fetchBrief(ctx, event.reason);
 	});
@@ -100,10 +101,6 @@ export default function kvault(pi: ExtensionAPI) {
 	pi.on("session_shutdown", async (_event, ctx) => {
 		await capture("stop", ctx);
 	});
-}
-
-function isUserMessage(e: Entry): boolean {
-	return e.type === "message" && e.message.role === "user";
 }
 
 /**

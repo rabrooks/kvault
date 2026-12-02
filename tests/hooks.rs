@@ -943,6 +943,41 @@ fn opencode_stop_writes_the_session_note_from_the_messages() {
 }
 
 #[test]
+fn input_over_the_stdin_cap_is_refused_by_name() {
+    let e = env(None);
+    let big = format!(
+        "{{\"session_id\":\"ses_x\",\"messages\":[{{\"role\":\"user\",\"text\":\"{}\"}}]}}",
+        "a".repeat(usize::try_from(kvault::hooks::STDIN_MAX).unwrap())
+    );
+    let v = opencode_hook(&e, "stop", &serde_json::from_str(&big).unwrap());
+    assert_eq!(v, serde_json::json!({}));
+    assert!(e.log().contains("hook input is over"), "{}", e.log());
+}
+
+#[test]
+fn an_agent_started_from_claude_code_keeps_its_own_session() {
+    let e = env(None);
+    for (var, id, harness) in [
+        ("PI_SESSION_ID", "019ad6f2-inner", "pi"),
+        ("OPENCODE_SESSION_ID", "ses_inner", "opencode"),
+    ] {
+        e.kvault()
+            .current_dir(e.fx.base.join("proj-a"))
+            .env("CLAUDE_CODE_SESSION_ID", "outer-claude-session")
+            .env(var, id)
+            .args(["recall", "lambda cold start"])
+            .assert()
+            .success();
+        let q = query_log(&e)
+            .into_iter()
+            .rfind(|l| l["event"] == "query")
+            .unwrap();
+        assert_eq!(q["session"], id);
+        assert_eq!(q["harness"], harness);
+    }
+}
+
+#[test]
 fn opencode_queries_carry_the_session_from_opencode_session_id() {
     let e = env(None);
     e.kvault()

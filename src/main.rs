@@ -168,11 +168,11 @@ fn setup(args: &SetupArgs) -> kvault::Result<()> {
     let home = directories::BaseDirs::new()
         .map(|d| d.home_dir().to_path_buf())
         .ok_or_else(|| Error::Other(anyhow::anyhow!("no home directory")))?;
-    let plan = setup::plan(harness, &home)?;
+    let dirs = setup::Dirs::from_env(&home);
     let outcome = if uninstall {
-        setup::uninstall(&plan, force)?
+        setup::uninstall(harness, &dirs, force)?
     } else {
-        setup::install(&plan, force)?
+        setup::install(&setup::plan(harness, &dirs)?, force)?
     };
     for line in &outcome.lines {
         outln!("{line}");

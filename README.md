@@ -295,7 +295,7 @@ loader's `name`/`description`/`metadata.type` frontmatter and a pointer line is 
 
 ```bash
 kvault setup pi                 # writes the extension and the skill
-kvault setup pi --uninstall     # removes them
+kvault setup pi --uninstall     # removes them (the skill stays while opencode uses it)
 ```
 
 `setup` writes two files, both built into the binary:
@@ -329,7 +329,7 @@ the shells it runs, which ties `recall` and `search` calls to the session for th
 
 ```bash
 kvault setup opencode               # writes the plugin and the skill
-kvault setup opencode --uninstall   # removes them
+kvault setup opencode --uninstall   # removes them (the skill stays while pi uses it)
 ```
 
 `setup` writes `plugins/kvault.ts` in opencode's global config directory
