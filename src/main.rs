@@ -7,7 +7,10 @@ use clap::Parser;
 use kvault::add::AddOptions;
 use kvault::bench::BenchOptions;
 use kvault::brief::BriefOptions;
-use kvault::cli::{Cli, Command, KindArg, ProjectFromArg, RecallFormat, RootCommand, SearchArgs};
+use kvault::cli::{
+    Cli, Command, Harness, KindArg, ProjectFromArg, RecallFormat, RootCommand, SearchArgs,
+    SetupArgs,
+};
 use kvault::config::{Config, ProjectFrom, RootConfig, contract_tilde, expand_tilde};
 use kvault::error::{Error, Milestone};
 use kvault::index::{self, IndexOptions};
@@ -17,7 +20,7 @@ use kvault::recall::RecallOptions;
 use kvault::roots::RootKind;
 use kvault::search::{Query, SearchOptions};
 use kvault::store::Store;
-use kvault::{get, hooks, render, roots, update};
+use kvault::{get, hooks, render, roots, setup, update};
 
 /// Write to stdout, ending the process quietly when the reader has gone
 /// away (`kvault status | head`): `print!` would panic on the closed pipe.
@@ -136,10 +139,11 @@ fn run(command: Command) -> kvault::Result<()> {
             },
             file.as_deref(),
         ),
-        Command::Hook { event } => {
-            outln!("{}", hooks::run(event));
+        Command::Hook { event, args } => {
+            outln!("{}", hooks::run(event, &args));
             Ok(())
         }
+        Command::Setup(args) => setup(&args),
         Command::Report { since, json, full } => report(since.as_deref(), json, full),
         Command::UpdateCheck { quiet } => update_check(quiet),
         Command::Links { .. } => not_yet("links", Milestone::M5Graph),
@@ -153,6 +157,30 @@ fn run(command: Command) -> kvault::Result<()> {
         #[cfg(feature = "mcp")]
         Command::Serve => not_yet("serve", Milestone::M6Mcp),
     }
+}
+
+fn setup(args: &SetupArgs) -> kvault::Result<()> {
+    let SetupArgs {
+        harness,
+        uninstall,
+        force,
+    } = *args;
+    let home = directories::BaseDirs::new()
+        .map(|d| d.home_dir().to_path_buf())
+        .ok_or_else(|| Error::Other(anyhow::anyhow!("no home directory")))?;
+    let plan = setup::plan(harness, &home)?;
+    let outcome = if uninstall {
+        setup::uninstall(&plan, force)?
+    } else {
+        setup::install(&plan, force)?
+    };
+    for line in &outcome.lines {
+        outln!("{line}");
+    }
+    if !uninstall && harness == Harness::Pi {
+        outln!("Start a new pi session, or run /reload in one, to load it.");
+    }
+    Ok(())
 }
 
 fn update_check(quiet: bool) -> kvault::Result<()> {

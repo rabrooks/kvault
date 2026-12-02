@@ -279,6 +279,40 @@ other unknowingly. In a Claude Code memory root the file uses that
 loader's `name`/`description`/`metadata.type` frontmatter and a pointer line is appended to
 `MEMORY.md`.
 
+## pi integration
+
+```bash
+kvault setup pi                 # writes the extension and the skill
+kvault setup pi --uninstall     # removes them
+```
+
+`setup` writes two files, both built into the binary:
+
+- `~/.pi/agent/extensions/kvault.ts` (under `PI_CODING_AGENT_DIR` when that is set), a
+  small extension that passes pi's events to `kvault hook … --harness pi`.
+- `~/.agents/skills/kvault/SKILL.md`, the same skill the Claude Code plugin carries.
+  pi reads `~/.agents/skills`, and so does opencode. kvault does not write to
+  `~/.claude/skills`: Claude Code gets the skill from its plugin.
+
+Each file is marked as written by `setup`. `setup` replaces or removes only marked files
+unless given `--force`. Run it again after upgrading the binary: the extension carries the
+binary's version, and the session-start notice says when the two differ. Start a new pi
+session, or `/reload` one, to load the extension. `KVAULT_BIN` points the extension at a
+binary that is not on `PATH`.
+
+| pi event | What the extension does |
+|---|---|
+| `session_start` (not `resume` or `fork`, and not a `reload` of a session that has started) | fetches the brief in the background |
+| first `before_agent_start` after that | adds the brief as a hidden message, kept in the session file, so resuming the session keeps it |
+| `session_compact` | fetches the brief again, for the next prompt |
+| `agent_settled`, `session_before_compact`, `session_shutdown` | `kvault hook stop` / `pre-compact` with the session file, which writes the session note as for Claude Code |
+
+kvault reads pi's session file directly. A pi session file can hold several branches,
+and kvault reads every record in file order, so prompts and files from an abandoned
+branch are included. pi's tools take paths relative to the session's working directory;
+the note lists them against the project like Claude Code's. pi sets `PI_SESSION_ID` in
+the shells it runs, which ties `recall` and `search` calls to the session for the query log.
+
 ### Query log
 
 `~/.local/state/kvault/queries.jsonl` (`KVAULT_QUERY_LOG` overrides; beside the index when
@@ -341,7 +375,8 @@ kvault status                                version, roots, counts, absent root
 kvault update-check [--quiet]                ask crates.io now for a newer release
 kvault report [--since 7d] [--json|--full]   what the query log says about a period
 kvault bench <queries.jsonl> [--baseline]    retrieval quality over a query file
-kvault hook session-start|stop|pre-compact   Claude Code hook entry points
+kvault setup pi [--uninstall] [--force]      install the pi extension and the skill
+kvault hook session-start|stop|pre-compact   agent hook entry points (--harness pi takes flags)
 kvault links / serve                         not built yet (exit 3)
 ```
 

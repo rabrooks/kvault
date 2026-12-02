@@ -18,6 +18,7 @@ use std::process::{Command, Stdio};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::cli::Harness;
 use crate::config::Config;
 use crate::error::{Error, Result};
 
@@ -154,6 +155,24 @@ pub fn plugin_notice(plugin_root: &Path) -> Option<String> {
         format!(
             "kvault: the plugin is {plugin} but the kvault binary is {binary}, so its hooks \
              may fail. Upgrade the binary: {UPGRADE_COMMAND}"
+        )
+    })
+}
+
+/// The notice for an adapter written by `kvault setup` that is older than
+/// this binary: `setup` writes the binary's own version into the adapter,
+/// so after `cargo install` the adapter lags until `setup` runs again.
+/// `None` when they agree, the adapter is newer, or `adapter` is not a
+/// version.
+#[must_use]
+pub fn adapter_notice(harness: Harness, adapter: &str) -> Option<String> {
+    let adapter = Version::parse(adapter)?;
+    let binary = Version::parse(current())?;
+    let name = harness.as_str();
+    (adapter < binary).then(|| {
+        format!(
+            "kvault: the {name} extension is {adapter} but the kvault binary is {binary}. \
+             Update the extension and skill: kvault setup {name}"
         )
     })
 }

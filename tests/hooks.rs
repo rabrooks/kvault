@@ -38,7 +38,22 @@ impl Env {
         cmd.env("KVAULT_NO_UPDATE_CHECK", "1");
         cmd.env_remove("KVAULT_UPDATE_URL");
         cmd.env_remove("CLAUDE_PLUGIN_ROOT");
+        for (var, _) in kvault::querylog::SESSION_ENVS {
+            cmd.env_remove(var);
+        }
         cmd
+    }
+
+    /// A hook as pi's adapter runs it: input as flags, nothing on stdin.
+    fn pi_hook(&self, event: &str, flags: &[&str]) -> serde_json::Value {
+        let out = self
+            .kvault()
+            .args(["hook", event, "--harness", "pi"])
+            .args(flags)
+            .assert()
+            .success();
+        let text = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text:?}"))
     }
 
     fn hook(&self, event: &str, stdin: &str) -> serde_json::Value {
@@ -650,4 +665,183 @@ fn turned_off_the_release_check_writes_and_spawns_nothing() {
         .success();
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert!(!cache.exists(), "the release check ran while turned off");
+}
+
+/// A pi session file: the header, the kvault brief the extension injected,
+/// a bare command, the first prompt, tool calls with paths relative to the
+/// session's cwd, and a final answer.
+fn pi_session(path: &Path, cwd: &Path) {
+    let msg = |id: &str, at: &str, message: serde_json::Value| {
+        serde_json::json!({"type":"message","id":id,"parentId":null,"timestamp":at,"message":message})
+            .to_string()
+    };
+    let lines = [
+        serde_json::json!({"type":"session","version":3,"id":"019ad6f2-7c3e-7b4a-9d1e-5f0c2a8b4e61",
+            "timestamp":"2026-12-01T18:00:00.000Z","cwd":cwd}).to_string(),
+        serde_json::json!({"type":"custom_message","id":"a0","parentId":null,"timestamp":"2026-12-01T18:00:01.000Z",
+            "customType":"kvault-brief","content":"# kvault: brief","display":false}).to_string(),
+        msg("a1", "2026-12-01T18:00:02.000Z", serde_json::json!({"role":"user",
+            "content":[{"type":"text","text":"/model"}],"timestamp":1})),
+        msg("a2", "2026-12-01T18:00:03.000Z", serde_json::json!({"role":"user",
+            "content":[{"type":"text","text":"Make the store use WAL mode"}],"timestamp":2})),
+        msg("a3", "2026-12-01T18:00:04.000Z", serde_json::json!({"role":"assistant","content":[
+            {"type":"thinking","thinking":"hm"},
+            {"type":"toolCall","id":"t1","name":"read","arguments":{"path":"src/store.rs"}},
+            {"type":"toolCall","id":"t2","name":"bash","arguments":{"command":"kvault get 1a2b3c4d"}}
+        ],"stopReason":"toolUse","timestamp":3})),
+        msg("a4", "2026-12-01T18:00:05.000Z", serde_json::json!({"role":"toolResult","toolCallId":"t1",
+            "toolName":"read","content":[{"type":"text","text":"fn open() {}"}],"isError":false,"timestamp":4})),
+        msg("a5", "2026-12-01T18:00:06.000Z", serde_json::json!({"role":"assistant","content":[
+            {"type":"toolCall","id":"t3","name":"edit","arguments":{"path":"src/store.rs",
+                "edits":[{"oldText":"a","newText":"b"}]}}
+        ],"timestamp":5})),
+        msg("a6", "2026-12-01T18:00:07.000Z", serde_json::json!({"role":"assistant","content":[
+            {"type":"text","text":"WAL is on, from the pi transcript."}],"stopReason":"stop","timestamp":6})),
+    ];
+    write(path, &(lines.join("\n") + "\n"));
+}
+
+#[test]
+fn pi_session_start_returns_the_brief_as_context() {
+    let e = env(None);
+    let cwd = e.fx.base.join("proj-a");
+    let cwd = cwd.to_str().unwrap();
+    let v = e.pi_hook(
+        "session-start",
+        &[
+            "--session-id",
+            "019ad6f2",
+            "--cwd",
+            cwd,
+            "--source",
+            "startup",
+        ],
+    );
+    let ctx = v["context"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no context in {v}"));
+    assert!(
+        ctx.contains("proj-a") && ctx.contains("Architecture"),
+        "{ctx}"
+    );
+    assert_eq!(v["notices"], serde_json::json!([]));
+    assert!(v.get("hookSpecificOutput").is_none(), "Claude's shape: {v}");
+    assert_eq!(e.log(), "", "hook logged an error");
+
+    let brief = query_log(&e)
+        .into_iter()
+        .find(|l| l["event"] == "brief")
+        .unwrap();
+    assert_eq!(brief["harness"], "pi");
+    assert_eq!(brief["session"], "019ad6f2");
+
+    let v = e.pi_hook(
+        "session-start",
+        &[
+            "--session-id",
+            "019ad6f2",
+            "--cwd",
+            cwd,
+            "--source",
+            "resume",
+        ],
+    );
+    assert_eq!(v, serde_json::json!({"context": "", "notices": []}));
+}
+
+#[test]
+fn pi_session_start_says_when_the_extension_is_older_than_the_binary() {
+    let e = env(None);
+    let cwd = e.fx.base.join("proj-a");
+    let flags = [
+        "--session-id",
+        "s",
+        "--cwd",
+        cwd.to_str().unwrap(),
+        "--source",
+        "startup",
+    ];
+    let v = e.pi_hook(
+        "session-start",
+        &[&flags[..], &["--adapter-version", "0.0.1"]].concat(),
+    );
+    let notices = v["notices"].as_array().unwrap();
+    assert_eq!(notices.len(), 1, "{v}");
+    assert!(
+        notices[0].as_str().unwrap().contains("kvault setup pi"),
+        "{v}"
+    );
+    let current = env!("CARGO_PKG_VERSION");
+    let v = e.pi_hook(
+        "session-start",
+        &[&flags[..], &["--adapter-version", current]].concat(),
+    );
+    assert_eq!(v["notices"], serde_json::json!([]));
+}
+
+#[test]
+fn pi_stop_writes_the_session_note_from_the_pi_transcript() {
+    let e = env(None);
+    let cwd = e.fx.base.join("proj-a");
+    let t = e.fx.base.join("2026-12-01T18-00-00-000Z_019ad6f2.jsonl");
+    pi_session(&t, &cwd);
+    let v = e.pi_hook(
+        "stop",
+        &[
+            "--session-id",
+            "019ad6f2-7c3e-7b4a-9d1e-5f0c2a8b4e61",
+            "--cwd",
+            cwd.to_str().unwrap(),
+            "--transcript",
+            t.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(v, serde_json::json!({}));
+    assert_eq!(e.log(), "", "hook logged an error");
+
+    let sessions = cwd.join("notes/sessions");
+    let files: Vec<_> = std::fs::read_dir(&sessions)
+        .unwrap()
+        .map(|d| d.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let name = files[0].file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(name, "2026-12-01-2a8b4e61.md");
+    let text = std::fs::read_to_string(&files[0]).unwrap();
+    assert!(
+        text.contains("title: Make the store use WAL mode\n"),
+        "{text}"
+    );
+    assert!(text.contains("files_touched:\n- src/store.rs\n"), "{text}");
+    assert!(
+        text.contains("- src/store.rs (edited ×1, read ×1)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("WAL is on, from the pi transcript."),
+        "{text}"
+    );
+    assert!(
+        !text.contains("# kvault: brief"),
+        "the injected brief is not a prompt: {text}"
+    );
+    assert!(!text.contains("/model"), "{text}");
+}
+
+#[test]
+fn pi_queries_carry_the_session_from_pi_session_id() {
+    let e = env(None);
+    let cwd = e.fx.base.join("proj-a");
+    e.kvault()
+        .current_dir(&cwd)
+        .env("PI_SESSION_ID", "019ad6f2")
+        .args(["recall", "lambda cold start"])
+        .assert()
+        .success();
+    let q = query_log(&e)
+        .into_iter()
+        .find(|l| l["event"] == "query")
+        .unwrap();
+    assert_eq!(q["session"], "019ad6f2");
+    assert_eq!(q["harness"], "pi");
 }
