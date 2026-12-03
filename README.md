@@ -12,10 +12,11 @@ session in any of them sees.
 
 ## Status
 
-**0.4.0, beta, in trial use.** Indexing, search, budgeted recall, the session brief, the
+**0.5.0, beta, in trial use.** Indexing, search, budgeted recall, the session brief, the
 Claude Code hooks and skill, session capture, `add`, the query log and `report` all work.
 The pi and opencode integrations (`kvault setup pi|opencode`) are new and have been run
-end to end only in scripted sessions.
+end to end only in scripted sessions. The team store (`kvault team`, new in 0.5.0) is tested
+against a shared folder and an S3 emulator, not yet against a real bucket.
 Two commands are declared but not built, and exit with code 3 saying so: `links` (link
 neighbours of a note) and `serve` (an MCP stdio adapter, behind `--features mcp`). Links
 are already extracted and used by the brief; there is no link-based ranking yet.
@@ -419,7 +420,7 @@ off. The plugin check stays on: it costs one small file read.
 
 ## Team store
 
-**New, not yet in a release.** A team shares notes through one store: an S3-compatible
+**New in 0.5.0.** A team shares notes through one store: an S3-compatible
 bucket (AWS S3, R2, MinIO, GCS interop) or a shared directory. Each person's kvault keeps a
 local mirror of it, indexed as roots of kind `team`, so search and the brief never wait on
 the network.
