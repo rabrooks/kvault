@@ -417,6 +417,44 @@ without `curl`, there is simply no notice. Other commands never touch the networ
 `[update_check] enabled = false` or `KVAULT_NO_UPDATE_CHECK=1` turns the release check
 off. The plugin check stays on: it costs one small file read.
 
+## Team store
+
+**New, not yet in a release.** A team shares notes through one store: an S3-compatible
+bucket (AWS S3, R2, MinIO, GCS interop) or a shared directory. Each person's kvault keeps a
+local mirror of it, indexed as roots of kind `team`, so search and the brief never wait on
+the network.
+
+```toml
+[team]
+bucket = "acme-kvault"            # S3; or: backend = "dir", path = "/mnt/shared/kvault"
+prefix = "kvault"                 # optional: several stores in one bucket
+# region = "eu-west-1"            # else AWS_REGION, then the profile's region, then us-east-1
+# endpoint = "https://<id>.r2.cloudflarestorage.com"   # non-AWS stores
+# profile = "work"                # else AWS_PROFILE, then the default chain
+# mirror = "~/kvault-team"        # default: team/ beside the index database
+```
+
+Credentials come from `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN`,
+then the profile's keys in `~/.aws/credentials`, then `aws configure export-credentials`
+(which covers SSO and the rest of what the AWS CLI can resolve). kvault needs `s3:ListBucket`,
+`s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` on the prefix; turn on bucket
+versioning to keep history.
+
+```
+kvault team sync                         fetch new and changed notes, drop deleted ones
+kvault team share <id|path> --propose    print the key and exact text; upload nothing
+kvault team share <id|path> [--project P | --global]   upload
+kvault team unshare <id|path|key>        remove from the store
+```
+
+Notes are stored as `<project>/<file>.md`, or `_global/<file>.md` for every project, and are
+stamped with `author`, `source_project` and `shared_at`. Sharing is a person's decision: an
+agent proposes with `--propose`, and a person approves the upload. Before uploading, kvault
+refuses a note that looks like it holds a credential (cloud keys, tokens, private keys).
+Every write is conditional on the version the mirror last saw. If someone else changed or
+added that key first, the write is refused: run `kvault team sync`, read their version,
+and share again.
+
 ## CLI
 
 ```
@@ -433,6 +471,7 @@ kvault status                                version, roots, counts, absent root
 kvault update-check [--quiet]                ask crates.io now for a newer release
 kvault report [--since 7d] [--json|--full]   what the query log says about a period
 kvault bench <queries.jsonl> [--baseline]    retrieval quality over a query file
+kvault team sync|share|unshare               the shared team store (see "Team store")
 kvault setup pi|opencode [--uninstall]       install the pi extension or opencode plugin, and the skill
 kvault hook session-start|stop|pre-compact   agent hook entry points (--harness claude|pi|opencode)
 kvault links / serve                         not built yet (exit 3)

@@ -1,0 +1,161 @@
+//! The team store end to end, with a shared-directory backend standing in
+//! for the bucket: two people with their own configs and indexes share one
+//! store.
+
+#![allow(clippy::unwrap_used)]
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use assert_cmd::Command;
+use common::{Fixture, fixture, write};
+use kvault::config::{TeamBackendKind, TeamConfig};
+use predicates::prelude::*;
+
+struct Person {
+    fx: Fixture,
+    config: PathBuf,
+}
+
+/// A person whose `[team]` is the directory `store`.
+fn person(store: &Path) -> Person {
+    let mut fx = fixture();
+    fx.config.team = Some(TeamConfig {
+        backend: TeamBackendKind::Dir,
+        path: Some(store.to_string_lossy().into_owned()),
+        mirror: Some(fx.base.join("team").to_string_lossy().into_owned()),
+        ..TeamConfig::default()
+    });
+    let config = fx.base.join("config.toml");
+    std::fs::write(&config, fx.config.to_toml().unwrap()).unwrap();
+    let p = Person { fx, config };
+    p.kvault().args(["index", "-q"]).assert().success();
+    p
+}
+
+impl Person {
+    fn kvault(&self) -> Command {
+        let mut cmd = Command::cargo_bin("kvault").unwrap();
+        cmd.env("KVAULT_CONFIG", &self.config);
+        cmd.env("KVAULT_DB", self.fx.base.join("index.db"));
+        cmd.env("GIT_CONFIG_GLOBAL", self.fx.base.join("gitconfig"));
+        cmd.env("USER", "ann");
+        cmd
+    }
+
+    fn note(&self, rel: &str) -> String {
+        self.fx.base.join(rel).to_string_lossy().into_owned()
+    }
+}
+
+#[test]
+fn a_shared_note_reaches_a_teammate_and_can_be_unshared() {
+    let shared = tempfile::tempdir().unwrap();
+    let ann = person(shared.path());
+    let bob = person(shared.path());
+
+    ann.kvault()
+        .args(["team", "share", &ann.note("proj-a/notes/sub/arch.md")])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("shared  proj-a/arch.md (add)"));
+    let uploaded = std::fs::read_to_string(shared.path().join("proj-a/arch.md")).unwrap();
+    assert!(uploaded.contains("author: \"ann\""), "{uploaded}");
+    assert!(
+        uploaded.contains("source_project: \"proj-a\""),
+        "{uploaded}"
+    );
+
+    bob.kvault()
+        .args(["team", "sync"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1 fetched"));
+    bob.kvault()
+        .args(["list", "--kind", "team"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("arch.md"));
+
+    // Ann shares it again from her (unchanged) copy: a replace of what she holds.
+    ann.kvault()
+        .args(["team", "share", &ann.note("proj-a/notes/sub/arch.md")])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("(replace)"));
+
+    // Bob's mirror is now stale, so his unshare is refused until he syncs.
+    bob.kvault()
+        .args(["team", "unshare", "proj-a/arch.md"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("kvault team sync"));
+    bob.kvault().args(["team", "sync", "-q"]).assert().success();
+    bob.kvault()
+        .args(["team", "unshare", "proj-a/arch.md"])
+        .assert()
+        .success();
+    assert!(!shared.path().join("proj-a/arch.md").exists());
+
+    ann.kvault()
+        .args(["team", "sync"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1 removed"));
+}
+
+#[test]
+fn two_people_cannot_both_create_one_key() {
+    let shared = tempfile::tempdir().unwrap();
+    let ann = person(shared.path());
+    let bob = person(shared.path());
+    for p in [&ann, &bob] {
+        write(
+            &p.fx.base.join("proj-a/notes/deploy.md"),
+            "# Deploy\n\nBlue-green with a ten minute bake before cutover.\n",
+        );
+        p.kvault().args(["index", "-q"]).assert().success();
+    }
+    ann.kvault()
+        .args(["team", "share", &ann.note("proj-a/notes/deploy.md")])
+        .assert()
+        .success();
+    bob.kvault()
+        .args(["team", "share", &bob.note("proj-a/notes/deploy.md")])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("changed in the team store"));
+}
+
+#[test]
+fn propose_uploads_nothing_and_secrets_are_refused() {
+    let shared = tempfile::tempdir().unwrap();
+    let ann = person(shared.path());
+    ann.kvault()
+        .args([
+            "team",
+            "share",
+            "--global",
+            "--propose",
+            &ann.note("proj-a/notes/readme.md"),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Proposed: add team note _global/readme.md",
+        ))
+        .stdout(predicate::str::contains("Short note in project a."));
+    assert!(std::fs::read_dir(shared.path()).unwrap().next().is_none());
+
+    write(
+        &ann.fx.base.join("proj-a/notes/creds.md"),
+        "# Creds\n\nkey AKIAABCDEFGHIJKLMNOP\n",
+    );
+    ann.kvault().args(["index", "-q"]).assert().success();
+    ann.kvault()
+        .args(["team", "share", &ann.note("proj-a/notes/creds.md")])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("line 3: AWS access key id"));
+}
