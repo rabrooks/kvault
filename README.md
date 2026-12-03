@@ -12,7 +12,7 @@ session in any of them sees.
 
 ## Status
 
-**0.3.0, beta, in trial use.** Indexing, search, budgeted recall, the session brief, the
+**0.4.0, beta, in trial use.** Indexing, search, budgeted recall, the session brief, the
 Claude Code hooks and skill, session capture, `add`, the query log and `report` all work.
 The pi and opencode integrations (`kvault setup pi|opencode`) are new and have been run
 end to end only in scripted sessions.
