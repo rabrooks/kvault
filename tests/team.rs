@@ -129,6 +129,59 @@ fn two_people_cannot_both_create_one_key() {
 }
 
 #[test]
+fn a_different_note_with_the_same_file_name_is_not_replaced() {
+    let shared = tempfile::tempdir().unwrap();
+    let ann = person(shared.path());
+    let bob = person(shared.path());
+    write(
+        &ann.fx.base.join("proj-a/notes/2025/plan.md"),
+        "# Ann's plan\n\nMove the queue to the new cluster.\n",
+    );
+    ann.kvault().args(["index", "-q"]).assert().success();
+    ann.kvault()
+        .args(["team", "share", &ann.note("proj-a/notes/2025/plan.md")])
+        .assert()
+        .success();
+    bob.kvault().args(["team", "sync", "-q"]).assert().success();
+    // Bob's own proj-a/notes/plan.md maps to the same key, proj-a/plan.md.
+    bob.kvault()
+        .args(["team", "share", &bob.note("proj-a/notes/plan.md")])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "is a different note (proj-a/2025/plan.md",
+        ));
+    let stored = std::fs::read_to_string(shared.path().join("proj-a/plan.md")).unwrap();
+    assert!(stored.contains("Ann's plan"));
+}
+
+#[test]
+fn a_teammates_project_name_does_not_claim_a_local_directory() {
+    let shared = tempfile::tempdir().unwrap();
+    let ann = person(shared.path());
+    let bob = person(shared.path());
+    // Ann shares under project `src`, which is also a directory in Bob's proj-a.
+    ann.kvault()
+        .args([
+            "team",
+            "share",
+            "--project",
+            "src",
+            &ann.note("proj-a/notes/readme.md"),
+        ])
+        .assert()
+        .success();
+    bob.kvault().args(["team", "sync", "-q"]).assert().success();
+    let cwd = bob.fx.base.join("proj-a/src");
+    std::fs::create_dir_all(&cwd).unwrap();
+    bob.kvault()
+        .args(["brief", "--cwd", cwd.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("# kvault: proj-a "));
+}
+
+#[test]
 fn propose_uploads_nothing_and_secrets_are_refused() {
     let shared = tempfile::tempdir().unwrap();
     let ann = person(shared.path());
@@ -144,6 +197,9 @@ fn propose_uploads_nothing_and_secrets_are_refused() {
         .success()
         .stdout(predicate::str::contains(
             "Proposed: add team note _global/readme.md",
+        ))
+        .stdout(predicate::str::contains(
+            "Run `kvault team share --global /",
         ))
         .stdout(predicate::str::contains("Short note in project a."));
     assert!(std::fs::read_dir(shared.path()).unwrap().next().is_none());
@@ -183,12 +239,25 @@ fn session_start_syncs_in_the_background_once_per_window() {
             .success();
     };
     start();
-    let copy = bob.fx.base.join("team/proj-a/arch.md");
+    // Wait for the detached sync to finish its work, index included, so it
+    // is not still writing when the test goes on or its tempdir goes.
+    let indexed = || {
+        let out = bob
+            .kvault()
+            .args(["list", "--kind", "team"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).contains("arch.md")
+    };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !copy.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(50));
+    while !indexed() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    assert!(copy.exists(), "the background sync never fetched the note");
+    assert!(
+        indexed(),
+        "the background sync never fetched and indexed the note"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(300));
 
     // Within the window a second session does not sync again.
     ann.kvault()

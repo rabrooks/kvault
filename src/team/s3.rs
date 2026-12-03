@@ -81,9 +81,15 @@ impl S3Backend {
                     UrlStyle::Path
                 },
             ),
+            // A dotted bucket name is not covered by the wildcard
+            // certificate as a host name: address it by path, as the SDKs do.
             None => (
                 format!("https://s3.{region}.amazonaws.com"),
-                UrlStyle::VirtualHost,
+                if name.contains('.') {
+                    UrlStyle::Path
+                } else {
+                    UrlStyle::VirtualHost
+                },
             ),
         };
         let endpoint = endpoint

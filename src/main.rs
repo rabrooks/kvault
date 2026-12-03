@@ -210,20 +210,33 @@ fn update_check(quiet: bool) -> kvault::Result<()> {
 }
 
 fn team(command: TeamCommand) -> kvault::Result<()> {
+    let background = matches!(
+        command,
+        TeamCommand::Sync {
+            background: true,
+            ..
+        }
+    );
+    match team_command(command) {
+        // Nobody is watching a background sync: an expired SSO login, a bad
+        // bucket or a broken config is found in the hook log.
+        Err(e) if background => {
+            hooks::log(HookEvent::SessionStart, &format!("team sync: {e:#}"));
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+fn team_command(command: TeamCommand) -> kvault::Result<()> {
     use kvault::team;
     let config = Config::load()?;
     let mut store = open_store()?;
     match command {
         TeamCommand::Sync { quiet, background } => {
-            match team::sync_and_index(&config, &mut store) {
-                Ok(report) if !quiet && !background => outln!("{report}"),
-                Ok(_) => {}
-                // Nobody is watching a background sync: an expired SSO
-                // login or a bad bucket is found in the hook log.
-                Err(e) if background => {
-                    hooks::log(HookEvent::SessionStart, &format!("team sync: {e:#}"));
-                }
-                Err(e) => return Err(e),
+            let report = team::sync_and_index(&config, &mut store)?;
+            if !quiet && !background {
+                outln!("{report}");
             }
         }
         TeamCommand::Share {
@@ -232,6 +245,16 @@ fn team(command: TeamCommand) -> kvault::Result<()> {
             global,
             propose,
         } => {
+            // The command to run once approved: the same note, the same key.
+            let approved = format!(
+                "kvault team share{} {}",
+                match (&project, global) {
+                    (Some(p), _) => format!(" --project {}", shell_quote(p)),
+                    (None, true) => " --global".to_owned(),
+                    (None, false) => String::new(),
+                },
+                shell_quote(&target)
+            );
             let opts = team::ShareOptions {
                 project,
                 global,
@@ -245,7 +268,7 @@ fn team(command: TeamCommand) -> kvault::Result<()> {
                     proposal.key,
                     proposal.source.display()
                 );
-                outln!("Run `kvault team share {target}` once a person approves.");
+                outln!("Run `{approved}` once a person approves.");
                 outln!("----");
                 out!("{}", proposal.text);
                 return Ok(());
@@ -261,6 +284,18 @@ fn team(command: TeamCommand) -> kvault::Result<()> {
         }
     }
     Ok(())
+}
+
+/// `s` as one shell word: bare when it is plainly safe, else single-quoted.
+fn shell_quote(s: &str) -> String {
+    let safe = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:@%+=,".contains(c));
+    if safe {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
 }
 
 fn not_yet(command: &'static str, milestone: Milestone) -> kvault::Result<()> {

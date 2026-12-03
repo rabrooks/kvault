@@ -26,7 +26,7 @@ use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::markdown::{self, Parsed};
-use crate::roots::{self, Root};
+use crate::roots::{self, Root, RootKind};
 use crate::store::{PROJECT_ALIASES_KEY, Store};
 
 /// A file modified within this window of the stored hash time is re-read
@@ -223,6 +223,32 @@ pub fn run(config: &Config, store: &mut Store, opts: &IndexOptions) -> Result<In
 
     report.elapsed_ms = started.elapsed().as_millis();
     Ok(report)
+}
+
+/// Delete the rows of team roots that are gone: a project whose last shared
+/// note was removed. Other absent roots are left alone, as everywhere else:
+/// a root that is missing now may be on a drive that comes back.
+///
+/// # Errors
+/// Returns an error if the database cannot be written.
+pub fn prune_absent_team_roots(config: &Config, store: &mut Store) -> Result<usize> {
+    let expanded = roots::expand_config(config);
+    let tx = store
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let team: Vec<String> = tx
+        .prepare("SELECT path FROM roots WHERE kind = ?1")?
+        .query_map([RootKind::Team.as_str()], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    let mut pruned = 0;
+    for path in team {
+        if !expanded.iter().any(|r| r.path == Path::new(&path)) {
+            prune_root(&tx, &path)?;
+            pruned += 1;
+        }
+    }
+    tx.commit()?;
+    Ok(pruned)
 }
 
 /// Delete a root and everything indexed under it. The `FTS` rows go first:

@@ -124,7 +124,7 @@ pub fn build(store: &Store, opts: &BriefOptions) -> Result<Brief> {
         for d in docs {
             if !seen.contains(&d.r.doc_id)
                 && !is_skipped(&opts.skip, &d.r.abs_path())
-                && !crate::team::is_local_copy(store, &d.r)?
+                && !crate::team::is_local_copy(store, d.r.doc_id)?
             {
                 kept.push(d);
             }
@@ -245,7 +245,11 @@ pub fn project_for(store: &Store, cwd: &Path) -> Result<Option<String>> {
     let roots: Vec<(String, String)> = store
         .conn()
         .prepare_cached(
-            "SELECT path, project FROM roots WHERE project IS NOT NULL AND present = 1",
+            // Team roots are named by teammates: their project names must not
+            // claim a directory of this machine (a shared `api` matching a
+            // repo's `api/`).
+            "SELECT path, project FROM roots
+             WHERE project IS NOT NULL AND present = 1 AND kind != 'team'",
         )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?;

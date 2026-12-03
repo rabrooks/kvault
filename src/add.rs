@@ -241,7 +241,7 @@ fn target(config: &Config, store: &Store, opts: &AddOptions) -> Result<(PathBuf,
     let mut candidates: Vec<Root> = expanded
         .into_iter()
         // The team mirror is overwritten by every sync: notes reach it
-        // through `kvault share`, never by writing into it.
+        // through `kvault team share`, never by writing into it.
         .filter(|r| r.project.as_deref() == Some(project.as_str()) && r.kind != RootKind::Team)
         .collect();
     candidates.sort_by_key(|r| match r.kind {

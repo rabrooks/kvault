@@ -787,6 +787,20 @@ pub fn run(store: &Store, query: &Query, opts: &SearchOptions) -> Result<SearchR
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.chunk_id.cmp(&b.chunk_id))
     });
+    // A team copy of a note also indexed here from its source goes before
+    // the cut, so it does not take one of the top `limit` places. With a
+    // root, kind or path filter the source may be filtered out, and the copy
+    // is all the user would see of it.
+    if opts.root.is_none() && opts.kind.is_none() && opts.path.is_none() {
+        let mut copies = HashSet::new();
+        let mut checked = HashSet::new();
+        for f in &fused {
+            if checked.insert(f.doc_id) && crate::team::is_local_copy(store, f.doc_id)? {
+                copies.insert(f.doc_id);
+            }
+        }
+        fused.retain(|f| !copies.contains(&f.doc_id));
+    }
     let limit = opts.limit.max(1);
     if !opts.per_chunk {
         fused = collapse(fused);
@@ -806,15 +820,6 @@ pub fn run(store: &Store, query: &Query, opts: &SearchOptions) -> Result<SearchR
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.chunk.chunk_id.cmp(&b.chunk.chunk_id))
     });
-    let mut copies = Vec::new();
-    for h in &hits {
-        if h.root_kind == crate::roots::RootKind::Team.as_str()
-            && crate::team::is_local_copy(store, h.doc())?
-        {
-            copies.push(h.chunk.chunk_id);
-        }
-    }
-    hits.retain(|h| !copies.contains(&h.chunk.chunk_id));
     hits.truncate(limit);
 
     Ok(SearchResult {
