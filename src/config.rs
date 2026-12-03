@@ -82,7 +82,7 @@ pub struct TeamConfig {
     pub path: Option<String>,
     /// The local mirror; defaults to `team/` beside the index database.
     pub mirror: Option<String>,
-    /// Sync in the background at session start.
+    /// Sync in the background at session start; on unless `false`.
     pub sync_on_start: Option<bool>,
 }
 

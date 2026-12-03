@@ -120,10 +120,16 @@ pub fn build(store: &Store, opts: &BriefOptions) -> Result<Brief> {
     let mut items: Vec<Item> = Vec::new();
     let mut lines: Vec<(Section, String)> = Vec::new();
     for (section, docs) in &sections {
-        let docs: Vec<&Doc> = docs
-            .iter()
-            .filter(|d| !seen.contains(&d.r.doc_id) && !is_skipped(&opts.skip, &d.r.abs_path()))
-            .collect();
+        let mut kept: Vec<&Doc> = Vec::new();
+        for d in docs {
+            if !seen.contains(&d.r.doc_id)
+                && !is_skipped(&opts.skip, &d.r.abs_path())
+                && !crate::team::is_local_copy(store, &d.r)?
+            {
+                kept.push(d);
+            }
+        }
+        let docs = kept;
         let firsts = first_chunks(store, &docs)?;
         for d in docs {
             if let Some(chunk) = firsts.get(&d.r.doc_id) {

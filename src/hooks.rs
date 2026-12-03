@@ -209,6 +209,7 @@ fn session_start(
         return Ok(respond(input.harness, None, &[]));
     }
     let notices = upgrade_notices(config, input);
+    let _ = crate::team::start_background_sync(config);
     store.conn().busy_timeout(SESSION_START_BUSY_TIMEOUT)?;
     if !config.effective_roots().is_empty()
         && let Err(e) = index::run(
