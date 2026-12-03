@@ -397,6 +397,7 @@ fn search(args: &SearchArgs) -> kvault::Result<()> {
                         id: h.chunk.id.clone(),
                         path: h.display_path.clone(),
                         file: h.doc().abs_path(),
+                        known: false,
                     })
                     .collect(),
             },
@@ -446,6 +447,7 @@ fn recall(
                         id: e.id.clone(),
                         path: e.path.clone(),
                         file: e.abs_path.clone(),
+                        known: false,
                     })
                     .collect(),
             },
@@ -492,10 +494,12 @@ fn brief(cwd: Option<&str>, budget: Option<usize>) -> kvault::Result<()> {
         Some(p) => expand_tilde(p),
         None => std::env::current_dir()?,
     };
+    let skip = kvault::context::Loaded::for_session(&cwd, kvault::cli::Harness::Claude).paths();
     let opts = BriefOptions {
         cwd,
         budget: budget.unwrap_or(config.brief.budget),
         recent_days: config.brief.recent_days,
+        skip,
     };
     out!("{}", kvault::brief::run(&store, &opts)?);
     Ok(())

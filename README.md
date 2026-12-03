@@ -232,7 +232,10 @@ marked `[stale]` and shown as a preview at most, never quoted in full.
 `kvault brief [--cwd P] [--budget N]` prints the context block the SessionStart hook injects
 for a working directory: pinned notes and rules, notes updated in the last 14 days, and
 notes elsewhere that link to or share tags with the project (the `session` tag aside), one
-line each with a chunk id.
+line each with a chunk id. Files the agent already loads at start are left out: `CLAUDE.md`,
+`CLAUDE.local.md` and `.claude/CLAUDE.md` up the directory tree (`AGENTS.md`, else
+`CLAUDE.md`, for pi and opencode), the global one, and in Claude Code the project's
+`MEMORY.md`.
 The project is the nearest ancestor directory whose name matches a configured root's
 project. The block fits the budget (2000 tokens by default) and stays under 8,000 characters
 so Claude Code does not swap it for a file preview; the header line is byte-stable across
@@ -369,15 +372,16 @@ arguments kvault reads (paths, commands, patch text) are sent. Files named in a 
 | Line | Written by | Holds |
 |---|---|---|
 | `query` | `search`, `recall` | the query, working directory, session, results shown, time taken; for `recall` also tokens printed, the share of the query found and whether the reply was a weak match |
-| `brief` | `SessionStart` hook | session, project, tokens, the notes listed, index size |
+| `brief` | `SessionStart` hook | session, project, tokens, the notes listed (each marked `known` when a file the agent loads at start names it), index size |
 | `session` | first Stop or `PreCompact` of a session | that the session completed a turn |
-| `use` | Stop, `PreCompact` | a note a query or the brief listed that the session then used: fetched with `kvault get`, touched by a file tool, named in a shell command, or named in the assistant's text |
+| `use` | Stop, `PreCompact` | a note a query or the brief listed that the session then used: fetched with `kvault get`, read by a file tool, named in a shell command that does more than write to it, or named in the assistant's text. Writing a note is not using it. For a brief note, `prior` says when the session could have found it anyway: `pointed` (a loaded `CLAUDE.md`, `AGENTS.md` or `MEMORY.md` names it or its directory) or `seen` (a prompt or a non-kvault tool's output named it before its first use) |
 
 It is the record of whether retrieval is helping. Nothing leaves the machine;
 `[query_log] enabled = false` turns it off.
 
 `kvault report [--since 7d] [--json]` summarises it: sessions given a brief, sessions that
-searched, queries with a result used, notes from the brief that were followed up, weak
+searched, queries with a result used, sessions that used a note only the brief named (and,
+apart, those whose brief notes something else had named too), weak
 matches, tokens and latency, hook errors. The summary holds counts and rates only (no
 query text, paths or project names), so it can be sent to someone else as it is, and
 `--json` makes several people's reports easy to pool. `kvault report --full` prints the

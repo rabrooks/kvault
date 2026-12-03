@@ -9,7 +9,7 @@
 //! edited. Promoting a session note into a durable decision note is the
 //! agent's job through the skill, not kvault's.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -71,8 +71,11 @@ pub struct Transcript {
     pub prompts: usize,
     /// Path as the tool call gave it → counts.
     pub files: BTreeMap<String, Touch>,
-    /// File tool calls, shell commands and assistant text, in order.
+    /// Prompts, tool calls, tool output and assistant text, in order.
     pub actions: Vec<Action>,
+    /// Ids of the shell calls that ran kvault, whose output is kvault's own
+    /// listing rather than the agent finding a note some other way.
+    pub kvault_calls: BTreeSet<String>,
     /// The middle of the transcript was not read: `files` and `actions`
     /// cover the end of the session only.
     pub partial: bool,
@@ -94,10 +97,16 @@ pub struct Action {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionKind {
-    /// A file tool read or edited the path.
+    /// A file tool read the path.
     File,
+    /// A file tool wrote or edited the path.
+    Edit,
     Shell,
     Said,
+    /// A prompt the user sent.
+    Prompt,
+    /// What a tool call other than kvault printed.
+    Output,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -487,11 +496,18 @@ pub fn scan_line(line: &str, t: &mut Transcript) {
                 Value::Array(blocks) => text_blocks(blocks),
                 _ => String::new(),
             };
-            if is_prompt(&text) {
-                t.prompts += 1;
-                if t.first_prompt.is_none() {
-                    t.first_prompt = Some(text);
+            if let Value::Array(blocks) = &msg.content {
+                for b in blocks.iter().filter(|b| b["type"] == "tool_result") {
+                    record_output(
+                        b["tool_use_id"].as_str(),
+                        &b["content"],
+                        rec.timestamp.as_deref(),
+                        t,
+                    );
                 }
+            }
+            if is_prompt(&text) {
+                record_prompt(&text, rec.timestamp.as_deref(), t);
             }
         }
         "assistant" => {
@@ -544,16 +560,13 @@ pub fn scan_messages(messages: &[Message], partial: bool, cwd: &Path) -> Transcr
                     t.started.clone_from(&m.at);
                 }
                 if is_prompt(&m.text) {
-                    t.prompts += 1;
-                    if t.first_prompt.is_none() {
-                        t.first_prompt = Some(m.text.clone());
-                    }
+                    record_prompt(&m.text, m.at.as_deref(), &mut t);
                 }
             }
             "assistant" => {
                 for call in &m.tools {
                     let at = call.at.as_deref().or(m.at.as_deref());
-                    record_tool(&call.name, &call.input, at, &mut t);
+                    record_tool(&call.name, &call.input, None, at, &mut t);
                 }
                 if !m.text.trim().is_empty() {
                     t.actions.push(Action {
@@ -588,6 +601,8 @@ struct PiRecord {
 #[derive(Deserialize)]
 struct PiMessage {
     role: String,
+    #[serde(default, rename = "toolCallId")]
+    tool_call_id: Option<String>,
     #[serde(default)]
     content: Value,
 }
@@ -620,16 +635,21 @@ pub fn scan_pi_line(line: &str, t: &mut Transcript) {
                 _ => String::new(),
             };
             if is_prompt(&text) && !is_pi_command(&text) {
-                t.prompts += 1;
-                if t.first_prompt.is_none() {
-                    t.first_prompt = Some(text);
-                }
+                record_prompt(&text, rec.timestamp.as_deref(), t);
             }
         }
         "assistant" => {
             if let Value::Array(blocks) = &msg.content {
                 assistant_blocks(blocks, "toolCall", "arguments", rec.timestamp.as_deref(), t);
             }
+        }
+        "toolResult" => {
+            record_output(
+                msg.tool_call_id.as_deref(),
+                &msg.content,
+                rec.timestamp.as_deref(),
+                t,
+            );
         }
         _ => {}
     }
@@ -654,7 +674,7 @@ fn assistant_blocks(
         if b["type"] == tool_type
             && let Some(name) = b["name"].as_str()
         {
-            record_tool(name, &b[args_key], at, t);
+            record_tool(name, &b[args_key], b["id"].as_str(), at, t);
         }
     }
     let text = text_blocks(blocks);
@@ -677,6 +697,49 @@ fn text_blocks(blocks: &[Value]) -> String {
         .join("\n")
 }
 
+fn record_prompt(text: &str, at: Option<&str>, t: &mut Transcript) {
+    t.prompts += 1;
+    if t.first_prompt.is_none() {
+        t.first_prompt = Some(text.to_owned());
+    }
+    t.actions.push(Action {
+        at: at.map(str::to_owned),
+        kind: ActionKind::Prompt,
+        text: text.to_owned(),
+    });
+}
+
+/// Output kept per tool call; a path the agent goes on to open is named
+/// near the top of a listing or a search far more often than past this.
+const OUTPUT_KEPT: usize = 32 * 1024;
+
+/// Record what a tool call printed, unless the call ran kvault. `content`
+/// is a string or an array of text blocks.
+fn record_output(call: Option<&str>, content: &Value, at: Option<&str>, t: &mut Transcript) {
+    if call.is_some_and(|id| t.kvault_calls.contains(id)) {
+        return;
+    }
+    let mut text = match content {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => text_blocks(blocks),
+        _ => return,
+    };
+    if text.len() > OUTPUT_KEPT {
+        let mut end = OUTPUT_KEPT;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    if !text.is_empty() {
+        t.actions.push(Action {
+            at: at.map(str::to_owned),
+            kind: ActionKind::Output,
+            text,
+        });
+    }
+}
+
 /// Slash commands and their caveats are user records too; they are not prompts.
 fn is_prompt(s: &str) -> bool {
     let s = s.trim_start();
@@ -687,7 +750,7 @@ fn is_prompt(s: &str) -> bool {
 /// one table serves Claude Code (`Read`, `file_path`), pi (`read`, `path`)
 /// and opencode (`read`, `filePath` in V1 and `path` in V2; `shell` or
 /// `bash`; `patch` or `apply_patch`, whose patch text names the files).
-fn record_tool(name: &str, input: &Value, at: Option<&str>, t: &mut Transcript) {
+fn record_tool(name: &str, input: &Value, id: Option<&str>, at: Option<&str>, t: &mut Transcript) {
     let name = name.to_ascii_lowercase();
     let mut act = |kind, text: &str| {
         t.actions.push(Action {
@@ -699,6 +762,9 @@ fn record_tool(name: &str, input: &Value, at: Option<&str>, t: &mut Transcript) 
     if name == "bash" || name == "shell" {
         if let Some(cmd) = input["command"].as_str() {
             act(ActionKind::Shell, cmd);
+            if let Some(id) = id.filter(|_| cmd.contains("kvault ")) {
+                t.kvault_calls.insert(id.to_owned());
+            }
         }
         return;
     }
@@ -748,7 +814,11 @@ fn record_file(path: &str, edit: bool, at: Option<&str>, t: &mut Transcript) {
     };
     t.actions.push(Action {
         at: at.map(str::to_owned),
-        kind: ActionKind::File,
+        kind: if edit {
+            ActionKind::Edit
+        } else {
+            ActionKind::File
+        },
         text: path.clone(),
     });
     let touch = t.files.entry(path).or_default();
@@ -1301,6 +1371,7 @@ mod tests {
         let at: Vec<_> = t
             .actions
             .iter()
+            .filter(|a| a.kind == ActionKind::File)
             .map(|a| (a.text.as_str(), a.at.as_deref()))
             .collect();
         assert_eq!(
@@ -1311,6 +1382,36 @@ mod tests {
             ]
         );
         assert_eq!(t.started.as_deref(), Some("2026-12-02T09:00:00Z"));
+    }
+
+    #[test]
+    fn prompts_tool_output_and_edits_are_told_apart() {
+        let lines = [
+            user("look at notes/plans/a-long-plan.md", "2026-12-02T09:00:00Z"),
+            assistant(&serde_json::json!([
+                {"type": "tool_use", "id": "k", "name": "Bash", "input": {"command": "kvault recall \"plan\""}},
+                {"type": "tool_use", "id": "g", "name": "Bash", "input": {"command": "grep -rl plan notes"}},
+                {"type": "tool_use", "id": "e", "name": "Edit", "input": {"file_path": "/p/notes/x.md"}}
+            ])),
+            serde_json::json!({"type": "user", "timestamp": "2026-12-02T09:00:02Z", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "k", "content": "#abcd  notes/from-kvault.md"},
+                {"type": "tool_result", "tool_use_id": "g", "content": [{"type": "text", "text": "notes/from-grep.md"}]}
+            ]}}).to_string(),
+        ];
+        let mut t = Transcript::default();
+        for l in &lines {
+            scan_line(l, &mut t);
+        }
+        let kinds: Vec<_> = t
+            .actions
+            .iter()
+            .map(|a| (a.kind, a.text.as_str()))
+            .collect();
+        assert!(kinds.contains(&(ActionKind::Prompt, "look at notes/plans/a-long-plan.md")));
+        assert!(kinds.contains(&(ActionKind::Output, "notes/from-grep.md")));
+        assert!(kinds.contains(&(ActionKind::Edit, "/p/notes/x.md")));
+        assert!(!kinds.iter().any(|(_, text)| text.contains("from-kvault")));
+        assert_eq!(t.prompts, 1, "tool results are not prompts");
     }
 
     #[test]

@@ -126,6 +126,7 @@ fn brief_header(ws: &Workspace) -> String {
             cwd: ws.base.join("work/mas"),
             budget: 2000,
             recent_days: 14,
+            skip: Vec::new(),
         },
     )
     .unwrap();
