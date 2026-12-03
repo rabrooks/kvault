@@ -23,6 +23,8 @@ pub enum RootKind {
     /// Reference material, ranked slightly below the others.
     Reference,
     Other,
+    /// The local mirror of the shared team store.
+    Team,
 }
 
 impl RootKind {
@@ -33,6 +35,7 @@ impl RootKind {
             Self::Notes => "notes",
             Self::Reference => "reference",
             Self::Other => "other",
+            Self::Team => "team",
         }
     }
 }

@@ -12,7 +12,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use crate::error::{Error, Result};
 
 /// Current schema version. Bump with every DDL change.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// Minimum `SQLite` version: `FTS5` `contentless_delete` arrived in 3.43.0.
 pub const MIN_SQLITE_VERSION: i32 = 3_043_000;
@@ -132,6 +132,10 @@ ALTER TABLE roots ADD COLUMN demote_factor REAL NOT NULL DEFAULT 1.0;
 const MIGRATE_V4: &str = "
 ALTER TABLE roots ADD COLUMN present INTEGER NOT NULL DEFAULT 1;
 ";
+
+/// The root-kind CHECK list as v1 wrote it, and as v6 widens it.
+const ROOT_KINDS_V1: &str = "kind IN ('memory','notes','reference','other')";
+const ROOT_KINDS_V6: &str = "kind IN ('memory','notes','reference','other','team')";
 
 /// v5: `observations` is deleted from by document and cascaded to from
 /// chunks; without these every deleted chunk scanned the whole table.
@@ -254,6 +258,10 @@ impl Store {
             self.conn.execute_batch(MIGRATE_V5)?;
             current = 5;
         }
+        if current == 5 {
+            self.migrate_v6()?;
+            current = 6;
+        }
         debug_assert_eq!(current, SCHEMA_VERSION);
         self.conn.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
@@ -262,6 +270,27 @@ impl Store {
         )?;
         self.conn
             .pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        Ok(())
+    }
+
+    /// v6: roots may be of kind `team`. `SQLite` cannot alter a CHECK
+    /// constraint, and rebuilding `roots` would cascade-delete every document,
+    /// so the constraint text is widened in place, the way the `SQLite` docs
+    /// describe for CHECK changes that existing rows already satisfy.
+    fn migrate_v6(&self) -> Result<()> {
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA schema_version", [], |r| r.get(0))?;
+        self.conn.execute_batch("PRAGMA writable_schema = ON")?;
+        let updated = self.conn.execute(
+            "UPDATE sqlite_schema SET sql = replace(sql, ?1, ?2)
+             WHERE type = 'table' AND name = 'roots'",
+            params![ROOT_KINDS_V1, ROOT_KINDS_V6],
+        );
+        self.conn
+            .execute_batch(&format!("PRAGMA schema_version = {}", version + 1))?;
+        self.conn.execute_batch("PRAGMA writable_schema = OFF")?;
+        updated?;
         Ok(())
     }
 
@@ -386,7 +415,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, SCHEMA_VERSION);
-        assert_eq!(s.meta("schema_version").unwrap().as_deref(), Some("5"));
+        assert_eq!(s.meta("schema_version").unwrap().as_deref(), Some("6"));
         let indexes: i64 = s
             .conn()
             .query_row(
@@ -522,6 +551,14 @@ mod tests {
             )
             .unwrap();
         assert!(plan.contains("observations_doc"), "{plan}");
+        s.conn()
+            .execute("INSERT INTO roots(path, kind) VALUES ('/t', 'team')", [])
+            .unwrap();
+        let ok: String = s
+            .conn()
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok, "ok");
     }
 
     #[test]

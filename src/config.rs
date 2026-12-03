@@ -40,10 +40,61 @@ pub struct Config {
     pub query_log: QueryLogConfig,
     pub prompt_search: PromptSearchConfig,
     pub update_check: UpdateCheckConfig,
+    /// The shared team store, `[team]`; absent means no team store.
+    pub team: Option<TeamConfig>,
     /// Path-prefix descriptions injected onto hits under that prefix.
     pub context: BTreeMap<String, String>,
     /// Per-project settings, keyed by the project's canonical name.
     pub projects: BTreeMap<String, ProjectConfig>,
+}
+
+/// Which kind of store holds the team's notes.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamBackendKind {
+    /// An S3-compatible bucket.
+    #[default]
+    S3,
+    /// A shared directory: a network mount or a synced folder.
+    Dir,
+}
+
+/// The shared team store, `[team]`. Notes are keyed `<project>/<file>.md`
+/// (`_global/<file>.md` for none) and mirrored into a local directory that
+/// is indexed like any other root.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct TeamConfig {
+    pub backend: TeamBackendKind,
+    /// S3: the bucket name.
+    pub bucket: Option<String>,
+    /// S3: key prefix inside the bucket, so one bucket can hold several stores.
+    pub prefix: String,
+    /// S3: region; else `AWS_REGION`, the profile's region, `us-east-1`.
+    pub region: Option<String>,
+    /// S3: endpoint URL for R2, `MinIO` and the like; AWS when unset.
+    pub endpoint: Option<String>,
+    /// S3: with `endpoint`, address the bucket as a host name rather than a path.
+    pub virtual_host: bool,
+    /// S3: AWS profile; else `AWS_PROFILE`, then the default chain.
+    pub profile: Option<String>,
+    /// Dir: the shared directory.
+    pub path: Option<String>,
+    /// The local mirror; defaults to `team/` beside the index database.
+    pub mirror: Option<String>,
+    /// Sync in the background at session start.
+    pub sync_on_start: Option<bool>,
+}
+
+impl TeamConfig {
+    /// The local mirror directory.
+    #[must_use]
+    pub fn mirror_dir(&self) -> Option<PathBuf> {
+        match &self.mirror {
+            Some(m) => Some(expand_tilde(m)),
+            None => Config::db_path().and_then(|db| db.parent().map(|d| d.join("team"))),
+        }
+    }
 }
 
 /// Settings for one project, `[projects.<name>]`.
@@ -364,6 +415,13 @@ impl Config {
             roots.push(RootConfig::new(
                 format!("{fallback}/*"),
                 RootKind::Other,
+                ProjectFrom::Dir,
+            ));
+        }
+        if let Some(mirror) = self.team.as_ref().and_then(TeamConfig::mirror_dir) {
+            roots.push(RootConfig::new(
+                format!("{}/*", mirror.display()),
+                RootKind::Team,
                 ProjectFrom::Dir,
             ));
         }

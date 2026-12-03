@@ -27,6 +27,7 @@
 //! | [`hooks`] | agent hook entry points |
 //! | [`setup`] | install the adapter and skill into other agents |
 //! | [`report`] | summary of the query log for a period |
+//! | [`team`] | shared team store: backends, mirror sync, share/unshare |
 //! | [`querylog`] | local record of searches and which results were used |
 //! | [`update`] | plugin/binary mismatch and new-release notices |
 //! | [`cli`] | clap command definitions |
@@ -54,6 +55,7 @@ pub mod roots;
 pub mod search;
 pub mod setup;
 pub mod store;
+pub mod team;
 pub mod update;
 
 pub use error::{Error, Result};

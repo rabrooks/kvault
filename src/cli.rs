@@ -104,6 +104,11 @@ pub enum Command {
         #[arg(long, short = 'n')]
         limit: Option<usize>,
     },
+    /// Share notes with your team through the team store
+    Team {
+        #[command(subcommand)]
+        command: TeamCommand,
+    },
     /// Show link neighbours of a document
     Links {
         target: String,
@@ -163,6 +168,35 @@ pub enum Command {
     /// Start the MCP stdio server
     #[cfg(feature = "mcp")]
     Serve,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TeamCommand {
+    /// Fetch new and changed team notes into the local mirror and index them
+    Sync {
+        #[arg(long, short)]
+        quiet: bool,
+    },
+    /// Upload a note to the team store. A person approves this: agents run
+    /// `--propose` and show its output first
+    Share {
+        /// Chunk id or path of the note
+        target: String,
+        /// Share under this project instead of the note's own
+        #[arg(long, conflicts_with = "global")]
+        project: Option<String>,
+        /// Share for every project
+        #[arg(long)]
+        global: bool,
+        /// Print the key and the exact text that would be uploaded; upload nothing
+        #[arg(long)]
+        propose: bool,
+    },
+    /// Remove a note from the team store
+    Unshare {
+        /// Chunk id, path, or key (`project/file.md`) of a team note
+        target: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

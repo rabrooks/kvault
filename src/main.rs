@@ -9,7 +9,7 @@ use kvault::bench::BenchOptions;
 use kvault::brief::BriefOptions;
 use kvault::cli::{
     Cli, Command, Harness, KindArg, ProjectFromArg, RecallFormat, RootCommand, SearchArgs,
-    SetupArgs,
+    SetupArgs, TeamCommand,
 };
 use kvault::config::{Config, ProjectFrom, RootConfig, contract_tilde, expand_tilde};
 use kvault::error::{Error, Milestone};
@@ -56,6 +56,7 @@ fn main() -> ExitCode {
     }
 }
 
+#[allow(clippy::too_many_lines, reason = "one arm per command")]
 fn run(command: Command) -> kvault::Result<()> {
     match command {
         Command::Status => status(),
@@ -146,6 +147,7 @@ fn run(command: Command) -> kvault::Result<()> {
         Command::Setup(args) => setup(&args),
         Command::Report { since, json, full } => report(since.as_deref(), json, full),
         Command::UpdateCheck { quiet } => update_check(quiet),
+        Command::Team { command } => team(command),
         Command::Links { .. } => not_yet("links", Milestone::M5Graph),
         Command::Bench {
             file,
@@ -202,6 +204,54 @@ fn update_check(quiet: bool) -> kvault::Result<()> {
             }
             Some(v) => outln!("kvault {now} is up to date (latest release {v})"),
             None => outln!("kvault {now}: no releases found"),
+        }
+    }
+    Ok(())
+}
+
+fn team(command: TeamCommand) -> kvault::Result<()> {
+    use kvault::team;
+    let config = Config::load()?;
+    let mut store = open_store()?;
+    match command {
+        TeamCommand::Sync { quiet } => {
+            let report = team::sync_and_index(&config, &mut store)?;
+            if !quiet {
+                outln!("{report}");
+            }
+        }
+        TeamCommand::Share {
+            target,
+            project,
+            global,
+            propose,
+        } => {
+            let opts = team::ShareOptions {
+                project,
+                global,
+                author: team::default_author(),
+            };
+            let proposal = team::prepare(&config, &store, &target, &opts)?;
+            let verb = if proposal.replaces { "replace" } else { "add" };
+            if propose {
+                outln!(
+                    "Proposed: {verb} team note {} (from {})",
+                    proposal.key,
+                    proposal.source.display()
+                );
+                outln!("Run `kvault team share {target}` once a person approves.");
+                outln!("----");
+                out!("{}", proposal.text);
+                return Ok(());
+            }
+            let backend = team::open(team::settings(&config)?)?;
+            team::upload(&config, &mut store, backend.as_ref(), &proposal)?;
+            outln!("shared  {} ({verb})", proposal.key);
+        }
+        TeamCommand::Unshare { target } => {
+            let backend = team::open(team::settings(&config)?)?;
+            let key = team::unshare(&config, &mut store, backend.as_ref(), &target)?;
+            outln!("unshared  {key}");
         }
     }
     Ok(())
