@@ -130,10 +130,49 @@ impl std::fmt::Display for SyncReport {
 /// Returns an error if the store cannot be listed or read, or the mirror
 /// cannot be written.
 pub fn sync(store: &dyn Backend, mirror: &Path) -> Result<SyncReport> {
-    let mut state = State::load(mirror)?;
+    let listed = store.list()?;
+    let known = State::load(mirror)?;
+    let mut changes = Changes::default();
+    let result = fetch(store, mirror, &known, listed, &mut changes);
+    // Save what was fetched even when a later key failed, so the files
+    // written so far are known to the next sync.
+    changes.save(mirror)?;
+    result
+}
+
+/// Keys whose mirror entry this process changed. Applied to the state file
+/// as it is on disk just before saving, so a `share` that saved while a
+/// long sync ran is kept.
+#[derive(Default)]
+struct Changes {
+    set: BTreeMap<String, String>,
+    removed: Vec<String>,
+}
+
+impl Changes {
+    fn save(&self, mirror: &Path) -> Result<()> {
+        if self.set.is_empty() && self.removed.is_empty() {
+            return Ok(());
+        }
+        let mut state = State::load(mirror)?;
+        for key in &self.removed {
+            state.etags.remove(key);
+        }
+        state.etags.extend(self.set.clone());
+        state.save(mirror)
+    }
+}
+
+fn fetch(
+    store: &dyn Backend,
+    mirror: &Path,
+    state: &State,
+    listed: Vec<Object>,
+    changes: &mut Changes,
+) -> Result<SyncReport> {
     let mut report = SyncReport::default();
     let mut seen = std::collections::BTreeSet::new();
-    for obj in store.list()? {
+    for obj in listed {
         let markdown = Path::new(&obj.key)
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("md"));
@@ -152,22 +191,36 @@ pub fn sync(store: &dyn Backend, mirror: &Path) -> Result<SyncReport> {
             continue;
         };
         write_mirror(&path, &bytes)?;
-        state.etags.insert(obj.key, etag);
+        changes.set.insert(obj.key, etag);
         report.fetched += 1;
     }
-    let gone: Vec<String> = state
-        .etags
-        .keys()
-        .filter(|k| !seen.contains(*k))
-        .cloned()
-        .collect();
-    for key in gone {
-        remove_mirror(mirror, &key)?;
-        state.etags.remove(&key);
-        report.removed += 1;
+    // What is on disk, not what the state file says, so a file left by an
+    // interrupted sync still goes when the store no longer has it.
+    for key in mirror_keys(mirror)? {
+        if !seen.contains(&key) {
+            remove_mirror(mirror, &key)?;
+            changes.removed.push(key);
+            report.removed += 1;
+        }
     }
-    state.save(mirror)?;
     Ok(report)
+}
+
+/// The keys of the markdown files in the mirror.
+fn mirror_keys(mirror: &Path) -> Result<Vec<String>> {
+    if !mirror.is_dir() {
+        return Ok(Vec::new());
+    }
+    Ok(DirBackend::new(mirror)
+        .list()?
+        .into_iter()
+        .map(|o| o.key)
+        .filter(|k| {
+            Path::new(k)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        })
+        .collect())
 }
 
 fn write_mirror(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -221,17 +274,7 @@ fn reindex(config: &Config, db: &mut Store) -> Result<()> {
         )?;
     }
     // A project dir removed by the sync is a root that is no longer there.
-    index::run(
-        config,
-        db,
-        &IndexOptions {
-            quiet: true,
-            prune: true,
-            only_root: None,
-            full: false,
-        },
-    )
-    .map(|_| ())
+    index::prune_absent_team_roots(config, db).map(|_| ())
 }
 
 /// Start `kvault team sync --background` detached, if a team store is
@@ -336,16 +379,48 @@ pub fn prepare(config: &Config, db: &Store, target: &str, opts: &ShareOptions) -
         &[
             ("author", opts.author.as_str()),
             ("source_project", source_project),
+            ("source_path", doc.rel_path.as_str()),
             ("shared_at", shared_at.as_str()),
         ],
     );
     let replaces = State::load(&mirror)?.etags.contains_key(&key);
+    if replaces {
+        same_note_or_refuse(&mirror.join(&key), &key, source_project, &doc.rel_path)?;
+    }
     Ok(Proposal {
         key,
         text,
         source: path,
         replaces,
     })
+}
+
+/// A key names one note: replacing it with a different note that happens to
+/// share its file name would silently delete a teammate's note. Team notes
+/// from before `source_path` was stamped carry no identity and are let through.
+fn same_note_or_refuse(existing: &Path, key: &str, project: &str, rel_path: &str) -> Result<()> {
+    let Ok(text) = std::fs::read_to_string(existing) else {
+        return Ok(());
+    };
+    let (fm, _) = crate::markdown::split_frontmatter(&text);
+    let field = |k: &str| fm.extra.get(k).and_then(|v| v.as_str()).map(str::to_owned);
+    let Some(path) = field("source_path") else {
+        return Ok(());
+    };
+    let theirs = (field("source_project").unwrap_or_default(), path);
+    if theirs.0 == project && theirs.1 == rel_path {
+        return Ok(());
+    }
+    Err(err(format!(
+        "{key} is a different note ({}{}, by {}); rename your file to share it under another key",
+        if theirs.0.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", theirs.0)
+        },
+        theirs.1,
+        field("author").unwrap_or_else(|| "someone".to_owned())
+    )))
 }
 
 fn resolve(db: &Store, target: &str) -> Result<get::DocRef> {
@@ -436,12 +511,7 @@ pub fn unshare(
         }
         path.strip_prefix(&mirror)
             .ok()
-            .map(|rel| {
-                rel.components()
-                    .map(|c| c.as_os_str().to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join("/")
-            })
+            .map(backend::key_from_rel)
             .ok_or_else(|| err(format!("{} is not a team note", path.display())))?
     };
     let etag = state.etags.get(&key).cloned().ok_or_else(|| {
@@ -465,48 +535,58 @@ pub fn unshare(
     Ok(key)
 }
 
-/// Whether `doc` is a team copy of a note this machine also indexes from
-/// its source: same project and file name outside the team roots, same body.
-/// The sharer would otherwise see every note they shared twice. A source
-/// edited since it was shared differs, and both stay visible.
+/// Whether the document is a team copy of a note this machine also indexes
+/// from its source: the stamped `source_project` and `source_path` name a
+/// non-team document, and the bodies match. The sharer would otherwise see
+/// every note they shared twice. A source edited since it was shared
+/// differs, and both stay visible.
 ///
 /// # Errors
 /// Returns an error if the index cannot be read.
-pub fn is_local_copy(db: &Store, doc: &get::DocRef) -> Result<bool> {
-    let row: Option<(String, Option<String>)> = db
+pub fn is_local_copy(db: &Store, doc_id: i64) -> Result<bool> {
+    let row = db
         .conn()
-        .query_row(
-            "SELECT r.kind, json_extract(d.frontmatter, '$.source_project')
-             FROM docs d JOIN roots r ON r.id = d.root_id WHERE d.id = ?1",
-            [doc.doc_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .ok();
-    let Some((kind, Some(source_project))) = row else {
+        .prepare_cached(
+            "SELECT r.path, d.rel_path,
+                    json_extract(d.frontmatter, '$.source_project'),
+                    json_extract(d.frontmatter, '$.source_path')
+             FROM docs d JOIN roots r ON r.id = d.root_id
+             WHERE d.id = ?1 AND r.kind = ?2",
+        )?
+        .query_row(rusqlite::params![doc_id, RootKind::Team.as_str()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        });
+    let (root, rel, project, source_path) = match row {
+        Ok(row) => row,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let Some(source_path) = source_path else {
         return Ok(false);
     };
-    if kind != RootKind::Team.as_str() {
-        return Ok(false);
-    }
-    let Some(file) = Path::new(&doc.rel_path).file_name() else {
-        return Ok(false);
-    };
-    let file = file.to_string_lossy();
-    let mut stmt = db.conn().prepare_cached(
-        "SELECT r.path, d.rel_path FROM docs d JOIN roots r ON r.id = d.root_id
-         WHERE d.active = 1 AND r.present = 1 AND r.kind != 'team' AND r.project = ?1
-           AND (d.rel_path = ?2 OR substr(d.rel_path, -length(?3)) = ?3)",
-    )?;
-    let sources = stmt
+    // Stamped empty when the source had no project.
+    let project = project.filter(|p| !p.is_empty());
+    let sources = db
+        .conn()
+        .prepare_cached(
+            "SELECT r.path, d.rel_path FROM docs d JOIN roots r ON r.id = d.root_id
+             WHERE d.active = 1 AND r.present = 1 AND r.kind != ?1
+               AND r.project IS ?2 AND d.rel_path = ?3",
+        )?
         .query_map(
-            rusqlite::params![source_project, file, format!("/{file}")],
+            rusqlite::params![RootKind::Team.as_str(), project, source_path],
             |r| Ok(Path::new(&r.get::<_, String>(0)?).join(r.get::<_, String>(1)?)),
         )?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     if sources.is_empty() {
         return Ok(false);
     }
-    let Ok(copy) = std::fs::read_to_string(doc.abs_path()) else {
+    let Ok(copy) = std::fs::read_to_string(Path::new(&root).join(rel)) else {
         return Ok(false);
     };
     let copy_body = body(&copy);
@@ -520,22 +600,42 @@ fn body(text: &str) -> &str {
     text.get(offset..).unwrap_or(text).trim()
 }
 
+/// Keys a sharer's frontmatter keeps to themselves: `pinned` would pin
+/// their note in every teammate's brief.
+const PERSONAL_KEYS: &[&str] = &["pinned"];
+
 /// Set frontmatter keys, adding a frontmatter block (with the title) when
-/// there is none. Existing values of those keys are replaced.
+/// there is none. Existing values of those keys, and [`PERSONAL_KEYS`], are
+/// dropped. The block is found the way the indexer finds it, so CRLF files
+/// and a `...` terminator are handled; it is written back with `\n`.
 #[must_use]
 pub fn stamp(text: &str, title: &str, fields: &[(&str, &str)]) -> String {
     let line = |k: &str, v: &str| format!("{k}: {}\n", serde_json::Value::from(v));
-    let (head, body) = match text
-        .strip_prefix("---\n")
-        .and_then(|rest| rest.find("\n---").map(|i| (&rest[..=i], &rest[i + 1..])))
-    {
-        Some((fm, rest)) => (fm.to_owned(), rest.to_owned()),
-        None => (line("title", title), format!("---\n{text}")),
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let (_, offset) = crate::markdown::split_frontmatter(text);
+    let (head, body) = if offset == 0 {
+        (line("title", title), text)
+    } else {
+        // The block between the opening `---` line and the closing one.
+        let mut lines: Vec<&str> = text[..offset].lines().skip(1).collect();
+        lines.pop();
+        (lines.join("\n"), &text[offset..])
     };
     let mut out = String::from("---\n");
+    let mut dropping = false;
     for l in head.lines() {
+        let l = l.trim_end_matches('\r');
+        // A continuation line belongs to the key above it.
+        if l.starts_with([' ', '\t']) || l.starts_with("- ") {
+            if !dropping {
+                out.push_str(l);
+                out.push('\n');
+            }
+            continue;
+        }
         let k = l.split(':').next().unwrap_or("").trim();
-        if !fields.iter().any(|(f, _)| *f == k) {
+        dropping = fields.iter().any(|(f, _)| *f == k) || PERSONAL_KEYS.contains(&k);
+        if !dropping {
             out.push_str(l);
             out.push('\n');
         }
@@ -545,7 +645,8 @@ pub fn stamp(text: &str, title: &str, fields: &[(&str, &str)]) -> String {
             out.push_str(&line(k, v));
         }
     }
-    out.push_str(&body);
+    out.push_str("---\n");
+    out.push_str(body);
     out
 }
 
@@ -635,6 +736,56 @@ mod tests {
             &[("author", "Ann"), ("source_project", "")],
         );
         assert_eq!(s, "---\ntitle: \"Hi\"\nauthor: \"Ann\"\n---\n# Hi\nbody\n");
+    }
+
+    #[test]
+    fn stamp_reads_frontmatter_as_the_indexer_does() {
+        // CRLF and a `...` terminator: one block, not a second one on top.
+        let s = stamp(
+            "---\r\ntitle: A\r\nkind: decision\r\npinned: true\r\n...\r\nbody\r\n",
+            "A",
+            &[("author", "Ann")],
+        );
+        assert_eq!(
+            s,
+            "---\ntitle: A\nkind: decision\nauthor: \"Ann\"\n---\nbody\r\n"
+        );
+        // A rule in the body is not the end of the frontmatter, and a
+        // replaced key's continuation lines go with it.
+        let s = stamp(
+            "---\ntitle: A\nauthor:\n  - old\n---\nintro\n\n---\n\nmore\n",
+            "A",
+            &[("author", "Ann")],
+        );
+        assert_eq!(
+            s,
+            "---\ntitle: A\nauthor: \"Ann\"\n---\nintro\n\n---\n\nmore\n"
+        );
+    }
+
+    #[test]
+    fn a_file_left_by_an_interrupted_sync_is_removed() -> Result<()> {
+        let remote = tempfile::tempdir()?;
+        let local = tempfile::tempdir()?;
+        // In the mirror but not in the state file, and gone from the store.
+        std::fs::create_dir_all(local.path().join("p"))?;
+        std::fs::write(local.path().join("p/orphan.md"), "x")?;
+        let r = sync(&DirBackend::new(remote.path()), local.path())?;
+        assert_eq!(r.removed, 1);
+        assert!(!local.path().join("p/orphan.md").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_shared_directory_is_an_error_not_an_empty_store() -> Result<()> {
+        let local = tempfile::tempdir()?;
+        std::fs::create_dir_all(local.path().join("p"))?;
+        std::fs::write(local.path().join("p/a.md"), "x")?;
+        let gone = DirBackend::new(local.path().join("not-mounted"));
+        assert!(sync(&gone, local.path()).is_err());
+        assert!(local.path().join("p/a.md").exists());
+        assert!(gone.put("p/a.md", b"x", &Condition::Absent).is_err());
+        Ok(())
     }
 
     #[test]

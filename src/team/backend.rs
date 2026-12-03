@@ -87,7 +87,22 @@ impl DirBackend {
     }
 
     fn path(&self, key: &str) -> Result<PathBuf> {
+        self.present()?;
         Ok(self.root.join(checked_key(key)?))
+    }
+
+    /// A missing directory is an unmounted share or a typo, never an empty
+    /// store: treating it as empty would remove every mirrored note, and
+    /// writing to it would "share" onto the local disk.
+    fn present(&self) -> Result<()> {
+        if self.root.is_dir() {
+            Ok(())
+        } else {
+            Err(Error::Other(anyhow::anyhow!(
+                "team store directory {} is not there (not mounted?)",
+                self.root.display()
+            )))
+        }
     }
 
     fn current(&self, key: &str) -> Result<Option<String>> {
@@ -101,10 +116,8 @@ fn etag_of(bytes: &[u8]) -> String {
 
 impl Backend for DirBackend {
     fn list(&self) -> Result<Vec<Object>> {
+        self.present()?;
         let mut out = Vec::new();
-        if !self.root.is_dir() {
-            return Ok(out);
-        }
         walk(&self.root, &self.root, &mut out)?;
         out.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(out)
@@ -163,18 +176,22 @@ fn walk(base: &Path, dir: &Path, out: &mut Vec<Object>) -> Result<()> {
         if entry.file_type()?.is_dir() {
             walk(base, &path, out)?;
         } else if let Ok(rel) = path.strip_prefix(base) {
-            let key = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
             out.push(Object {
-                key,
+                key: key_from_rel(rel),
                 etag: etag_of(&std::fs::read(&path)?),
             });
         }
     }
     Ok(())
+}
+
+/// The key of a file at `rel` under the store or mirror root.
+#[must_use]
+pub fn key_from_rel(rel: &Path) -> String {
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Write through a temporary file and rename, so a reader never sees half a note.
