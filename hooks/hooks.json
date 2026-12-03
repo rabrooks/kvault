@@ -8,6 +8,13 @@
         ]
       }
     ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          { "type": "command", "command": "kvault hook prompt", "async": true, "timeout": 10 }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [

@@ -16,6 +16,11 @@
 //! written by the Stop and `PreCompact` hooks from the transcript, once per
 //! (query, result, how).
 //!
+//! A `prompt` line records what a search on the user's prompt found, in
+//! shadow: nothing was added to the agent's context, so a later use of one of
+//! its notes means the session reached that note without help. Those uses
+//! are logged like the brief's, `from: prompt`.
+//!
 //! A note the brief listed may have been reached another way: a file the
 //! harness loaded at start names it, or a prompt or a tool's output named it
 //! before the agent first used it. Such a use is logged with its
@@ -87,6 +92,7 @@ pub enum Event {
     Use(UseEvent),
     Brief(BriefEvent),
     Session(SessionEvent),
+    Prompt(PromptEvent),
 }
 
 impl Event {
@@ -98,6 +104,7 @@ impl Event {
             Self::Use(e) => &e.at,
             Self::Brief(e) => &e.at,
             Self::Session(e) => &e.at,
+            Self::Prompt(e) => &e.at,
         }
     }
 }
@@ -134,6 +141,66 @@ pub struct BriefEvent {
     pub roots: i64,
     /// The notes the brief listed.
     pub hits: Vec<LoggedHit>,
+}
+
+/// The user sent a prompt and kvault searched it, in shadow: the hits are
+/// what it would have offered, and none were shown to the agent.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PromptEvent {
+    pub at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    /// The session's project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    /// Length of the prompt in characters. The prompt itself is not kept.
+    pub chars: usize,
+    /// Why no search ran: `command`, `short` or `few_terms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
+    /// The words of the prompt searched for, rarest in the index first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terms: Vec<String>,
+    /// Some hit passed the bar for being added to the context.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub would_add: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ms: Option<u64>,
+    /// The best hits, best first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hits: Vec<PromptHit>,
+}
+
+/// One hit of a prompt search.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PromptHit {
+    #[serde(flatten)]
+    pub hit: LoggedHit,
+    /// The hit's project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Share of the searched terms the hit contains, in hundredths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_pct: Option<u32>,
+    /// The session's brief listed it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_brief: bool,
+    /// It passed the bar for being added to the context.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub add: bool,
+}
+
+impl PromptHit {
+    /// A note from a project other than the session's.
+    #[must_use]
+    pub fn elsewhere(&self, session_project: Option<&str>) -> bool {
+        self.project.is_some() && self.project.as_deref() != session_project
+    }
 }
 
 /// A session completed a turn. Written once per session, by the first Stop
@@ -226,6 +293,8 @@ pub enum Source {
     #[default]
     Query,
     Brief,
+    /// A prompt search, in shadow: the session was never shown the note.
+    Prompt,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -303,6 +372,18 @@ pub fn record_brief(config: &Config, mut event: BriefEvent) {
     };
     event.hits.truncate(MAX_HITS);
     let _ = append(&path, &[Event::Brief(event)]);
+}
+
+/// Append a prompt search to the log at the configured location, if
+/// enabled. Failures are ignored.
+pub fn record_prompt(config: &Config, event: PromptEvent) {
+    if !config.query_log.enabled || event.session.is_empty() {
+        return;
+    }
+    let Some(path) = Config::query_log_path() else {
+        return;
+    };
+    let _ = append(&path, &[Event::Prompt(event)]);
 }
 
 /// Append events, one line each, in a single write so concurrent writers
@@ -420,12 +501,24 @@ pub fn mark_used(
     }
     // (listed at, listed from where, by what, the notes)
     let listings = events.iter().filter_map(|e| match e {
-        Event::Query(q) if q.session.as_deref() == Some(session) => {
-            Some((&q.at, q.cwd.as_deref(), Source::Query, &q.hits))
-        }
-        Event::Brief(b) if b.session == session => {
-            Some((&b.at, b.cwd.as_deref(), Source::Brief, &b.hits))
-        }
+        Event::Query(q) if q.session.as_deref() == Some(session) => Some((
+            &q.at,
+            q.cwd.as_deref(),
+            Source::Query,
+            q.hits.iter().collect::<Vec<_>>(),
+        )),
+        Event::Brief(b) if b.session == session => Some((
+            &b.at,
+            b.cwd.as_deref(),
+            Source::Brief,
+            b.hits.iter().collect(),
+        )),
+        Event::Prompt(p) if p.session == session && !p.hits.is_empty() => Some((
+            &p.at,
+            p.cwd.as_deref(),
+            Source::Prompt,
+            p.hits.iter().map(|h| &h.hit).collect(),
+        )),
         _ => None,
     });
     for (at, listed_cwd, from, hits) in listings {
@@ -441,8 +534,8 @@ pub fn mark_used(
             };
             let prior = match from {
                 Source::Query => None,
-                Source::Brief if hit.known => Some(Prior::Pointed),
-                Source::Brief => {
+                Source::Brief | Source::Prompt if hit.known => Some(Prior::Pointed),
+                Source::Brief | Source::Prompt => {
                     named_before(hit, listed_cwd, &later[..first]).then_some(Prior::Seen)
                 }
             };

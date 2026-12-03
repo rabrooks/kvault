@@ -450,8 +450,33 @@ fn lex_units(expr: &str) -> (Vec<Unit>, Vec<Unit>) {
     (positive, negative)
 }
 
-fn is_stopword(w: &str) -> bool {
+/// Whether a query drops `w` (lowercase) as a stopword.
+#[must_use]
+pub fn is_stopword(w: &str) -> bool {
     STOPWORDS.contains(&w)
+}
+
+/// How many chunks contain `word`, matched the way a bare query word is
+/// (prefix-matched from [`PREFIX_MIN_LEN`] characters), and how many
+/// chunks there are. `None` for a word a query would not search for.
+///
+/// # Errors
+/// Returns an error if the index cannot be queried.
+pub fn chunks_containing(store: &Store, word: &str) -> Result<Option<(i64, i64)>> {
+    let query = Query::parse(word);
+    let [unit] = query.positive.as_slice() else {
+        return Ok(None);
+    };
+    let conn = store.conn();
+    let total = conn
+        .prepare_cached("SELECT COUNT(*) FROM chunks")?
+        .query_row([], |r| r.get::<_, i64>(0))?;
+    let containing = conn
+        .prepare_cached("SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH ?1")
+        .map_err(fts_error)?
+        .query_row([unit.fts()], |r| r.get::<_, i64>(0))
+        .map_err(fts_error)?;
+    Ok(Some((containing, total)))
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {

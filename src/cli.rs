@@ -285,6 +285,9 @@ pub struct HookArgs {
     /// Version of the adapter calling the hook, for the upgrade notice
     #[arg(long)]
     pub adapter_version: Option<String>,
+    /// The prompt the user sent, for `prompt`
+    #[arg(long)]
+    pub prompt: Option<String>,
 }
 
 /// A coding agent kvault integrates with.
@@ -313,6 +316,8 @@ impl Harness {
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum HookEvent {
     SessionStart,
+    /// The user sent a prompt
+    Prompt,
     Stop,
     PreCompact,
 }

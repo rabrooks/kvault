@@ -38,6 +38,7 @@ pub struct Config {
     pub capture: CaptureConfig,
     pub brief: BriefConfig,
     pub query_log: QueryLogConfig,
+    pub prompt_search: PromptSearchConfig,
     pub update_check: UpdateCheckConfig,
     /// Path-prefix descriptions injected onto hits under that prefix.
     pub context: BTreeMap<String, String>,
@@ -203,6 +204,32 @@ impl Default for QueryLogConfig {
     fn default() -> Self {
         Self { enabled: true }
     }
+}
+
+/// Searching each prompt the user sends.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct PromptSearchConfig {
+    pub mode: PromptSearchMode,
+}
+
+impl Default for PromptSearchConfig {
+    fn default() -> Self {
+        Self {
+            mode: PromptSearchMode::Shadow,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptSearchMode {
+    /// Not searched.
+    Off,
+    /// Searched and logged to the query log; nothing is added to the
+    /// agent's context. Needs the query log.
+    #[default]
+    Shadow,
 }
 
 /// The once-a-day look at crates.io for a newer kvault release.

@@ -133,6 +133,9 @@ recent_days = 14
 [query_log]
 enabled = true
 
+[prompt_search]
+mode = "shadow"                        # search each prompt and log what it found; "off" to stop
+
 [update_check]
 enabled = true                         # once-a-day look for a newer release
 ```
@@ -246,13 +249,14 @@ runs except the counts and a coarse index age at its end.
 The repository is also a Claude Code plugin (`hooks/hooks.json`, `skills/kvault/SKILL.md`,
 `.claude-plugin/plugin.json`) and its own single-plugin marketplace
 (`.claude-plugin/marketplace.json`). With the binary on `PATH`, install it as shown in the
-quick start, run one session with `claude --plugin-dir <clone>`, or copy the three hook
+quick start, run one session with `claude --plugin-dir <clone>`, or copy the four hook
 entries into `~/.claude/settings.json` and the skill directory into `~/.claude/skills/`.
 The hooks:
 
 | Event | Command | What it does |
 |---|---|---|
 | `SessionStart` (`startup`, `clear`, `compact`; not `resume` or `fork`) | `kvault hook session-start` | incremental index, then injects `kvault brief` for the session's `cwd` as `additionalContext`; logs the brief |
+| `UserPromptSubmit` (runs in the background) | `kvault hook prompt` | searches the prompt across every project and logs what it would have added; adds nothing to the context (`[prompt_search]`) |
 | `Stop` | `kvault hook stop` | writes or rewrites the session note, indexes it; logs which listed notes the session used |
 | `PreCompact` | `kvault hook pre-compact` | same as Stop, so a compaction never loses the note |
 
@@ -374,7 +378,8 @@ arguments kvault reads (paths, commands, patch text) are sent. Files named in a 
 | `query` | `search`, `recall` | the query, working directory, session, results shown, time taken; for `recall` also tokens printed, the share of the query found and whether the reply was a weak match |
 | `brief` | `SessionStart` hook | session, project, tokens, the notes listed (each marked `known` when a file the agent loads at start names it), index size |
 | `session` | first Stop or `PreCompact` of a session | that the session completed a turn |
-| `use` | Stop, `PreCompact` | a note a query or the brief listed that the session then used: fetched with `kvault get`, read by a file tool, named in a shell command that does more than write to it, or named in the assistant's text. Writing a note is not using it. For a brief note, `prior` says when the session could have found it anyway: `pointed` (a loaded `CLAUDE.md`, `AGENTS.md` or `MEMORY.md` names it or its directory) or `seen` (a prompt or a non-kvault tool's output named it before its first use) |
+| `prompt` | `UserPromptSubmit` hook | a search of the user's prompt, in shadow (nothing is added to the agent's context): the prompt's length but not its text, the words searched, the top hits with their project and share of the words found, and which would have been added. A hit passes when it ranks in the top 3, has 70% of the words, and neither the brief nor a loaded file already names it. Slash commands, prompts of fewer than three content words, and prompts with fewer than two indexed words are skipped |
+| `use` | Stop, `PreCompact` | a note a query, the brief or a prompt search listed that the session then used: fetched with `kvault get`, read by a file tool, named in a shell command that does more than write to it, or named in the assistant's text. Writing a note is not using it. For a brief note, `prior` says when the session could have found it anyway: `pointed` (a loaded `CLAUDE.md`, `AGENTS.md` or `MEMORY.md` names it or its directory) or `seen` (a prompt or a non-kvault tool's output named it before its first use) |
 
 It is the record of whether retrieval is helping. Nothing leaves the machine;
 `[query_log] enabled = false` turns it off.
@@ -382,7 +387,8 @@ It is the record of whether retrieval is helping. Nothing leaves the machine;
 `kvault report [--since 7d] [--json]` summarises it: sessions given a brief, sessions that
 searched, queries with a result used, sessions that used a note only the brief named (and,
 apart, those whose brief notes something else had named too), weak
-matches, tokens and latency, hook errors. The summary holds counts and rates only (no
+matches, tokens and latency, prompt searches (how many would have added a note, how many
+from another project, and how many of those notes the session used anyway), hook errors. The summary holds counts and rates only (no
 query text, paths or project names), so it can be sent to someone else as it is, and
 `--json` makes several people's reports easy to pool. `kvault report --full` prints the
 log lines themselves, which do contain query text and file paths: read it before sharing.

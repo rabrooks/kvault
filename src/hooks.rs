@@ -1,4 +1,4 @@
-//! Agent hook entry points: `kvault hook session-start|stop|pre-compact`.
+//! Agent hook entry points: `kvault hook session-start|prompt|stop|pre-compact`.
 //!
 //! Contract: read the input (Claude Code's `JSON` on stdin, or flags from
 //! another harness's adapter), print `JSON` on stdout, always exit 0. On
@@ -8,14 +8,17 @@
 //! [`crate::brief::MAX_BYTES`]. Stop and `PreCompact` do no LLM work and
 //! finish in milliseconds. `SessionStart` also carries upgrade notices from
 //! [`crate::update`] in `systemMessage`, which the user sees and the model
-//! does not; no hook waits on the network.
+//! does not; no hook waits on the network. `prompt` searches the user's
+//! prompt in shadow (see [`crate::prompt`]): it logs what it found and
+//! answers `{}`, so Claude Code runs it in the background.
 //!
 //! Claude Code gets its own response shape. Every other harness gets
 //! `{"context": "<brief>", "notices": [...]}` from `SessionStart` and its
 //! adapter decides how to put the brief in front of the model.
 
+use std::collections::HashSet;
 use std::io::{Read, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -24,11 +27,12 @@ use serde_json::{Value, json};
 use crate::brief::{self, BriefOptions};
 use crate::capture::{self, CaptureInput};
 use crate::cli::{Harness, HookArgs, HookEvent};
-use crate::config::Config;
+use crate::config::{Config, PromptSearchMode};
 use crate::context::Loaded;
 use crate::error::{Error, Result};
 use crate::index::{self, IndexOptions};
 use crate::pack::{ByteHeuristic, TokenCounter};
+use crate::prompt;
 use crate::querylog;
 use crate::store::Store;
 use crate::update;
@@ -62,6 +66,8 @@ pub struct HookInput {
     pub messages: Option<Vec<capture::Message>>,
     /// `messages` leaves out part of the session's middle.
     pub partial: bool,
+    /// `UserPromptSubmit` only: the prompt the user sent.
+    pub prompt: Option<String>,
 }
 
 impl HookInput {
@@ -83,6 +89,9 @@ impl HookInput {
         if let Some(v) = &args.adapter_version {
             self.adapter_version = Some(v.clone());
         }
+        if let Some(v) = &args.prompt {
+            self.prompt = Some(v.clone());
+        }
     }
 }
 
@@ -91,6 +100,7 @@ impl HookEvent {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SessionStart => "session-start",
+            Self::Prompt => "prompt",
             Self::Stop => "stop",
             Self::PreCompact => "pre-compact",
         }
@@ -176,6 +186,10 @@ pub fn handle(event: HookEvent, input: &HookInput) -> Result<Value> {
     };
     match event {
         HookEvent::SessionStart => session_start(&config, &mut store, input, &cwd),
+        HookEvent::Prompt => {
+            prompt_search(&config, &store, input, &cwd)?;
+            Ok(json!({}))
+        }
         HookEvent::Stop | HookEvent::PreCompact => {
             capture_session(event, &config, &mut store, input, &cwd);
             Ok(json!({}))
@@ -250,6 +264,62 @@ fn session_start(
         },
     );
     Ok(respond(input.harness, Some(&brief.text), &notices))
+}
+
+/// Search the user's prompt and log what was found. Nothing is returned for
+/// the agent: the search runs in shadow.
+fn prompt_search(config: &Config, store: &Store, input: &HookInput, cwd: &Path) -> Result<()> {
+    let Some(prompt) = input.prompt.as_deref() else {
+        return Ok(());
+    };
+    if config.prompt_search.mode == PromptSearchMode::Off
+        || !config.query_log.enabled
+        || input.session_id.is_empty()
+    {
+        return Ok(());
+    }
+    let Some(log_path) = Config::query_log_path() else {
+        return Ok(());
+    };
+    let started = std::time::Instant::now();
+    let briefed: HashSet<PathBuf> = querylog::read_session(&log_path, &input.session_id)?
+        .into_iter()
+        .filter_map(|e| match e {
+            querylog::Event::Brief(b) if b.session == input.session_id => Some(b.hits),
+            _ => None,
+        })
+        .flatten()
+        .map(|h| h.file)
+        .collect();
+    let loaded = Loaded::for_session(cwd, input.harness);
+    let outcome = prompt::run(
+        store,
+        prompt,
+        &prompt::Session {
+            id: &input.session_id,
+            briefed: &briefed,
+            loaded: &loaded,
+        },
+    )?;
+    let would_add = outcome.would_add();
+    querylog::record_prompt(
+        config,
+        querylog::PromptEvent {
+            at: jiff::Timestamp::now().to_string(),
+            version: querylog::version(),
+            session: input.session_id.clone(),
+            harness: Some(input.harness.as_str().to_owned()),
+            project: brief::project_for(store, cwd)?,
+            cwd: Some(cwd.to_path_buf()),
+            chars: prompt.chars().count(),
+            skipped: outcome.skipped.map(|s| s.as_str().to_owned()),
+            terms: outcome.terms,
+            would_add,
+            ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+            hits: outcome.hits,
+        },
+    );
+    Ok(())
 }
 
 /// The `SessionStart` response for `harness`.

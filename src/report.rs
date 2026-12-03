@@ -26,6 +26,7 @@ pub struct Summary {
     pub sessions: Sessions,
     pub queries: Queries,
     pub briefs: Briefs,
+    pub prompts: Prompts,
     /// Listed notes that were then used, by what listed them and how.
     pub uses: BTreeMap<String, usize>,
     /// Size of the index at the last brief of the period.
@@ -89,6 +90,33 @@ pub struct Briefs {
     pub empty: usize,
 }
 
+/// Prompt searches, run in shadow: what they would have added, and whether
+/// the session reached those notes anyway.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct Prompts {
+    /// Prompts the hook saw.
+    pub seen: usize,
+    /// Prompts searched; the rest were skipped.
+    pub searched: usize,
+    /// Skipped as a slash command, too short, or with too few indexed words.
+    pub skipped_command: usize,
+    pub skipped_short: usize,
+    pub skipped_few_terms: usize,
+    /// Searches with a hit that passed the bar for being added.
+    pub would_add: usize,
+    /// Of those, searches where such a hit was from another project.
+    pub would_add_elsewhere: usize,
+    /// Sessions with at least one search that would have added a note.
+    pub sessions_would_add: usize,
+    /// Notes that would have been added and that the session then used
+    /// anyway, by (session, note).
+    pub added_then_used: usize,
+    /// Of those, notes from another project.
+    pub added_then_used_elsewhere: usize,
+    pub ms_p50: Option<u64>,
+    pub ms_p95: Option<u64>,
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
 pub struct Corpus {
     pub docs: i64,
@@ -126,8 +154,10 @@ fn distinct(sets: &[&HashSet<&str>]) -> usize {
 }
 
 /// Summarise events. `hook_errors` is counted by the caller, from the hook
-/// log.
+/// log. One pass over the log, so the counts for each kind of line sit
+/// together.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn summarize(events: &[Event], hook_errors: usize) -> Summary {
     let mut s = Summary {
         hook_errors,
@@ -160,6 +190,7 @@ pub fn summarize(events: &[Event], hook_errors: usize) -> Summary {
                     Source::Brief => {
                         otherwise.insert(u.session.as_str());
                     }
+                    Source::Prompt => {}
                 }
             }
             Event::Brief(b) => {
@@ -175,6 +206,7 @@ pub fn summarize(events: &[Event], hook_errors: usize) -> Summary {
                     roots: b.roots,
                 });
             }
+            Event::Prompt(p) => versions.extend(p.version.clone()),
             Event::Session(x) => {
                 versions.extend(x.version.clone());
                 completed.insert(x.session.as_str());
@@ -209,10 +241,11 @@ pub fn summarize(events: &[Event], hook_errors: usize) -> Summary {
         }
     }
     s.queries.with_a_used_result = queries_used(events, &used_queries);
+    let (prompts, prompted) = prompts(events);
     s.versions = versions.into_iter().collect();
     s.sessions = Sessions {
         seen: distinct(&[
-            &briefed, &completed, &searched, &used, &followed, &otherwise,
+            &briefed, &completed, &searched, &used, &followed, &otherwise, &prompted,
         ]),
         briefed: briefed.len(),
         completed: completed.len(),
@@ -221,12 +254,67 @@ pub fn summarize(events: &[Event], hook_errors: usize) -> Summary {
         followed_the_brief: followed.len(),
         brief_note_reached_otherwise: otherwise.difference(&followed).count(),
     };
+    s.prompts = prompts;
     s.queries.recall_tokens_p50 = percentile(&mut recall_tokens, 50);
     s.queries.ms_p50 = percentile(&mut millis, 50);
     s.queries.ms_p95 = percentile(&mut millis, 95);
     s.briefs.tokens_p50 = percentile(&mut brief_tokens, 50);
     s.briefs.items_p50 = percentile(&mut brief_items, 50);
     s
+}
+
+/// What the prompt searches found, and which of the notes they would have
+/// added the session then used; and the sessions that sent a prompt.
+fn prompts(events: &[Event]) -> (Prompts, HashSet<&str>) {
+    let mut ps = Prompts::default();
+    let (mut millis, mut sessions, mut prompted) = (Vec::new(), HashSet::new(), HashSet::new());
+    // (session, prompt time, note) of each hit that would have been added,
+    // and whether it was from another project.
+    let mut added: BTreeMap<(&str, &str, &str), bool> = BTreeMap::new();
+    for p in events.iter().filter_map(|e| match e {
+        Event::Prompt(p) => Some(p),
+        _ => None,
+    }) {
+        ps.seen += 1;
+        prompted.insert(p.session.as_str());
+        match p.skipped.as_deref() {
+            None => ps.searched += 1,
+            Some("command") => ps.skipped_command += 1,
+            Some("short") => ps.skipped_short += 1,
+            Some(_) => ps.skipped_few_terms += 1,
+        }
+        millis.extend(p.ms);
+        if p.would_add {
+            ps.would_add += 1;
+            sessions.insert(p.session.as_str());
+        }
+        let mut elsewhere = false;
+        for h in p.hits.iter().filter(|h| h.add) {
+            let other = h.elsewhere(p.project.as_deref());
+            elsewhere |= other;
+            added.insert(
+                (p.session.as_str(), p.at.as_str(), h.hit.id.as_str()),
+                other,
+            );
+        }
+        ps.would_add_elsewhere += usize::from(elsewhere);
+    }
+    // Several prompts may offer the same note; it is counted once a session.
+    let used: BTreeMap<(&str, &str), bool> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Use(u) if u.from == Source::Prompt => added
+                .get(&(u.session.as_str(), u.query_at.as_str(), u.id.as_str()))
+                .map(|&other| ((u.session.as_str(), u.id.as_str()), other)),
+            _ => None,
+        })
+        .collect();
+    ps.added_then_used = used.len();
+    ps.added_then_used_elsewhere = used.values().filter(|&&o| o).count();
+    ps.sessions_would_add = sessions.len();
+    ps.ms_p50 = percentile(&mut millis, 50);
+    ps.ms_p95 = percentile(&mut millis, 95);
+    (ps, prompted)
 }
 
 /// In-session queries one of whose results was used, by (session, query time).
@@ -248,6 +336,7 @@ fn use_key(u: &querylog::UseEvent) -> String {
     let from = match u.from {
         Source::Query => "query",
         Source::Brief => "brief",
+        Source::Prompt => "prompt",
     };
     let how = match u.how {
         How::Get => "get",
@@ -382,6 +471,7 @@ impl Summary {
             opt(b.items_p50),
             opt(b.tokens_p50)
         );
+        self.prompts.render(&mut out);
         let uses = if self.uses.is_empty() {
             "none".to_owned()
         } else {
@@ -394,6 +484,35 @@ impl Summary {
         let _ = writeln!(out, "uses      {uses}");
         let _ = writeln!(out, "hooks     {} errors logged", self.hook_errors);
         out
+    }
+}
+
+impl Prompts {
+    fn render(&self, out: &mut String) {
+        let p = self;
+        if p.seen > 0 {
+            let _ = writeln!(
+                out,
+                "prompts   {} seen, {} searched in shadow (skipped: {} commands, {} short, {} too few indexed words)",
+                p.seen, p.searched, p.skipped_command, p.skipped_short, p.skipped_few_terms
+            );
+            let _ = writeln!(
+                out,
+                "          {} would have added a note ({} of searched; {} with one from another project), in {} sessions",
+                p.would_add,
+                share(p.would_add, p.searched),
+                p.would_add_elsewhere,
+                p.sessions_would_add
+            );
+            let _ = writeln!(
+                out,
+                "          {} of those notes the session used anyway ({} from another project); time p50 {} ms, p95 {} ms",
+                p.added_then_used,
+                p.added_then_used_elsewhere,
+                opt(p.ms_p50),
+                opt(p.ms_p95)
+            );
+        }
     }
 }
 

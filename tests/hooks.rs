@@ -1027,3 +1027,104 @@ fn the_brief_skips_loaded_files_and_marks_notes_they_name() {
     assert_eq!(known.len(), 1, "{hits:?}");
     assert!(known[0].ends_with("sub/arch.md"), "{known:?}");
 }
+
+#[test]
+fn prompt_is_searched_in_shadow_and_a_later_use_is_reported() {
+    let e = env(None);
+    let cwd = e.fx.base.join("proj-b");
+    let session = "sess-prompt";
+    let prompt =
+        |text: &str| serde_json::json!({"session_id":session,"cwd":cwd,"prompt":text}).to_string();
+    // Nothing for the agent, whatever the prompt.
+    let topic = "How should we tune lambda cold start with provisioned concurrency?";
+    assert_eq!(e.hook("prompt", &prompt(topic)), serde_json::json!({}));
+    assert_eq!(
+        e.hook("prompt", &prompt("yes continue")),
+        serde_json::json!({})
+    );
+    assert_eq!(e.hook("prompt", &prompt("/clear")), serde_json::json!({}));
+    assert_eq!(e.log(), "");
+
+    let log = query_log(&e);
+    assert_eq!(log.len(), 3, "{log:?}");
+    let searched = &log[0];
+    assert_eq!(searched["event"], "prompt");
+    assert_eq!(searched["project"], "proj-b");
+    assert!(searched.get("prompt").is_none(), "the prompt is not kept");
+    assert_eq!(searched["chars"], topic.chars().count());
+    assert_eq!(searched["would_add"], true, "{searched}");
+    let plan = searched["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| {
+            h["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("proj-a/notes/plan.md")
+        })
+        .unwrap_or_else(|| panic!("{searched}"));
+    assert_eq!(plan["project"], "proj-a");
+    assert_eq!(plan["add"], true);
+    assert_eq!(log[1]["skipped"], "short");
+    assert_eq!(log[2]["skipped"], "command");
+
+    // The agent finds the plan on its own.
+    let t = e.fx.base.join("transcript.jsonl");
+    let lines = [
+        serde_json::json!({"type":"user","message":{"role":"user","content":topic},
+            "timestamp":"2026-10-28T16:45:30.000Z"})
+        .to_string(),
+        serde_json::json!({"type":"assistant","timestamp":"2999-01-01T00:00:00.000Z",
+            "message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"t1","name":"Read","input":{"file_path":plan["file"]}}
+        ]}})
+        .to_string(),
+    ];
+    write(&t, &(lines.join("\n") + "\n"));
+    e.hook(
+        "stop",
+        &serde_json::json!({"session_id":session,"cwd":cwd,"transcript_path":t,
+            "last_assistant_message":"done"})
+        .to_string(),
+    );
+    let used: Vec<_> = query_log(&e)
+        .into_iter()
+        .filter(|l| l["event"] == "use")
+        .collect();
+    assert_eq!(used.len(), 1, "{used:?}");
+    assert_eq!(used[0]["from"], "prompt");
+    assert_eq!(used[0]["id"], plan["id"]);
+
+    let out = e.kvault().args(["report"]).assert().success();
+    let text = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    assert!(
+        text.contains("prompts   3 seen, 1 searched in shadow (skipped: 1 commands, 1 short"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "1 would have added a note (100% of searched; 1 with one from another project)"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("1 of those notes the session used anyway (1 from another project)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn prompt_search_can_be_turned_off() {
+    let mut fx = fixture();
+    fx.config.prompt_search.mode = kvault::config::PromptSearchMode::Off;
+    let config = fx.base.join("config.toml");
+    std::fs::write(&config, fx.config.to_toml().unwrap()).unwrap();
+    let log = fx.base.join("hooks.log");
+    let e = Env { fx, config, log };
+    let input = serde_json::json!({"session_id":"s","cwd":e.fx.base.join("proj-a"),
+        "prompt":"tune lambda cold start provisioned concurrency"})
+    .to_string();
+    assert_eq!(e.hook("prompt", &input), serde_json::json!({}));
+    assert!(query_log(&e).is_empty());
+}

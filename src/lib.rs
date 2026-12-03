@@ -45,6 +45,7 @@ pub mod index;
 pub mod list;
 pub mod markdown;
 pub mod pack;
+pub mod prompt;
 pub mod querylog;
 pub mod recall;
 pub mod render;
