@@ -159,3 +159,95 @@ fn propose_uploads_nothing_and_secrets_are_refused() {
         .failure()
         .stderr(predicate::str::contains("line 3: AWS access key id"));
 }
+
+#[test]
+fn session_start_syncs_in_the_background_once_per_window() {
+    let shared = tempfile::tempdir().unwrap();
+    let ann = person(shared.path());
+    let bob = person(shared.path());
+    ann.kvault()
+        .args(["team", "share", &ann.note("proj-a/notes/sub/arch.md")])
+        .assert()
+        .success();
+
+    let start = || {
+        bob.kvault()
+            .env("KVAULT_LOG", bob.fx.base.join("hooks.log"))
+            .env("KVAULT_NO_UPDATE_CHECK", "1")
+            .args(["hook", "session-start"])
+            .write_stdin(
+                serde_json::json!({"session_id": "s1", "cwd": bob.fx.base.join("proj-a"), "source": "startup"})
+                    .to_string(),
+            )
+            .assert()
+            .success();
+    };
+    start();
+    let copy = bob.fx.base.join("team/proj-a/arch.md");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !copy.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(copy.exists(), "the background sync never fetched the note");
+
+    // Within the window a second session does not sync again.
+    ann.kvault()
+        .args([
+            "team",
+            "share",
+            "--global",
+            &ann.note("proj-a/notes/readme.md"),
+        ])
+        .assert()
+        .success();
+    start();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(!bob.fx.base.join("team/_global/readme.md").exists());
+}
+
+#[test]
+fn the_sharer_sees_one_hit_until_the_source_changes() {
+    let shared = tempfile::tempdir().unwrap();
+    let ann = person(shared.path());
+    let bob = person(shared.path());
+    ann.kvault()
+        .args(["team", "share", &ann.note("proj-a/notes/sub/arch.md")])
+        .assert()
+        .success();
+    bob.kvault().args(["team", "sync", "-q"]).assert().success();
+
+    let hits = |p: &Person| {
+        let out = p
+            .kvault()
+            .args(["search", "sqlite single writer WAL", "--format", "json"])
+            .output()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+        v["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["root_kind"].as_str().unwrap().to_owned())
+            .filter(|k| k == "notes" || k == "team")
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        hits(&ann),
+        vec!["notes"],
+        "the team copy duplicates the source"
+    );
+    // Bob indexes the same fixture, so he also has the source: one hit too.
+    assert_eq!(hits(&bob), vec!["notes"]);
+
+    // Ann edits her source: the shared version is now different, so both show.
+    write(
+        &ann.fx.base.join("proj-a/notes/sub/arch.md"),
+        "---\ntitle: Architecture\n---\n# Architecture\n\nThe storage layer is sqlite with a \
+         single writer and WAL mode, now with a read replica.\n",
+    );
+    ann.kvault().args(["index", "-q"]).assert().success();
+    let mut kinds = hits(&ann);
+    kinds.sort();
+    assert_eq!(kinds, vec!["notes", "team"]);
+}

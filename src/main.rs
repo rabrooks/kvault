@@ -8,8 +8,8 @@ use kvault::add::AddOptions;
 use kvault::bench::BenchOptions;
 use kvault::brief::BriefOptions;
 use kvault::cli::{
-    Cli, Command, Harness, KindArg, ProjectFromArg, RecallFormat, RootCommand, SearchArgs,
-    SetupArgs, TeamCommand,
+    Cli, Command, Harness, HookEvent, KindArg, ProjectFromArg, RecallFormat, RootCommand,
+    SearchArgs, SetupArgs, TeamCommand,
 };
 use kvault::config::{Config, ProjectFrom, RootConfig, contract_tilde, expand_tilde};
 use kvault::error::{Error, Milestone};
@@ -214,10 +214,16 @@ fn team(command: TeamCommand) -> kvault::Result<()> {
     let config = Config::load()?;
     let mut store = open_store()?;
     match command {
-        TeamCommand::Sync { quiet } => {
-            let report = team::sync_and_index(&config, &mut store)?;
-            if !quiet {
-                outln!("{report}");
+        TeamCommand::Sync { quiet, background } => {
+            match team::sync_and_index(&config, &mut store) {
+                Ok(report) if !quiet && !background => outln!("{report}"),
+                Ok(_) => {}
+                // Nobody is watching a background sync: an expired SSO
+                // login or a bad bucket is found in the hook log.
+                Err(e) if background => {
+                    hooks::log(HookEvent::SessionStart, &format!("team sync: {e:#}"));
+                }
+                Err(e) => return Err(e),
             }
         }
         TeamCommand::Share {

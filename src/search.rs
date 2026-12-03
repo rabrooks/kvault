@@ -806,6 +806,15 @@ pub fn run(store: &Store, query: &Query, opts: &SearchOptions) -> Result<SearchR
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.chunk.chunk_id.cmp(&b.chunk.chunk_id))
     });
+    let mut copies = Vec::new();
+    for h in &hits {
+        if h.root_kind == crate::roots::RootKind::Team.as_str()
+            && crate::team::is_local_copy(store, h.doc())?
+        {
+            copies.push(h.chunk.chunk_id);
+        }
+    }
+    hits.retain(|h| !copies.contains(&h.chunk.chunk_id));
     hits.truncate(limit);
 
     Ok(SearchResult {

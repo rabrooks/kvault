@@ -440,6 +440,14 @@ then the profile's keys in `~/.aws/credentials`, then `aws configure export-cred
 `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` on the prefix; turn on bucket
 versioning to keep history.
 
+Each session start runs a sync in the background, at most once every 10 minutes; the session
+does not wait for it, so it sees the mirror as the previous sync left it. Failures (an
+expired SSO login, say) go to the hook log. Turn it off with `sync_on_start = false`.
+
+When you share a note, you would otherwise find it twice, as your own note and as the team
+copy. Search and the brief hide the team copy while its text matches your note's. Once you
+edit your note, both show until you share it again.
+
 ```
 kvault team sync                         fetch new and changed notes, drop deleted ones
 kvault team share <id|path> --propose    print the key and exact text; upload nothing

@@ -176,6 +176,9 @@ pub enum TeamCommand {
     Sync {
         #[arg(long, short)]
         quiet: bool,
+        /// Run as the session-start sync: errors go to the hook log, exit 0
+        #[arg(long, hide = true)]
+        background: bool,
     },
     /// Upload a note to the team store. A person approves this: agents run
     /// `--propose` and show its output first

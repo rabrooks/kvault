@@ -24,6 +24,11 @@ use crate::index::{self, IndexOptions};
 use crate::roots::{self, RootKind};
 use crate::store::Store;
 
+/// Marker whose mtime is when a session last started a background sync.
+const SYNC_MARK: &str = ".kvault-team-sync";
+/// Sessions started closer together than this share one sync.
+const SYNC_EVERY: std::time::Duration = std::time::Duration::from_mins(10);
+
 /// Mirror bookkeeping: the `ETag` each mirrored key had when fetched.
 const STATE_FILE: &str = ".kvault-team.json";
 
@@ -229,6 +234,51 @@ fn reindex(config: &Config, db: &mut Store) -> Result<()> {
     .map(|_| ())
 }
 
+/// Start `kvault team sync --background` detached, if a team store is
+/// configured, `sync_on_start` is not off, and no session started one in
+/// the last [`SYNC_EVERY`]. The session does not wait: its brief and
+/// searches use the mirror as the previous sync left it.
+///
+/// Returns whether a sync was started.
+#[must_use]
+pub fn start_background_sync(config: &Config) -> bool {
+    let Some(team) = &config.team else {
+        return false;
+    };
+    if team.sync_on_start == Some(false) {
+        return false;
+    }
+    let Ok(mirror) = mirror(team) else {
+        return false;
+    };
+    let mark = mirror.join(SYNC_MARK);
+    let recent = std::fs::metadata(&mark)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < SYNC_EVERY);
+    // Mark before spawning: a mark that cannot be written must not mean a
+    // sync every session.
+    if recent || std::fs::create_dir_all(&mirror).is_err() || std::fs::write(&mark, b"").is_err() {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["team", "sync", "--background"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // Its own process group, so ending the hook's group does not end it.
+        cmd.process_group(0);
+    }
+    cmd.spawn().is_ok()
+}
+
 /// A note ready to upload: its key and the exact bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Proposal {
@@ -413,6 +463,61 @@ pub fn unshare(
     state.save(&mirror)?;
     reindex(config, db)?;
     Ok(key)
+}
+
+/// Whether `doc` is a team copy of a note this machine also indexes from
+/// its source: same project and file name outside the team roots, same body.
+/// The sharer would otherwise see every note they shared twice. A source
+/// edited since it was shared differs, and both stay visible.
+///
+/// # Errors
+/// Returns an error if the index cannot be read.
+pub fn is_local_copy(db: &Store, doc: &get::DocRef) -> Result<bool> {
+    let row: Option<(String, Option<String>)> = db
+        .conn()
+        .query_row(
+            "SELECT r.kind, json_extract(d.frontmatter, '$.source_project')
+             FROM docs d JOIN roots r ON r.id = d.root_id WHERE d.id = ?1",
+            [doc.doc_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    let Some((kind, Some(source_project))) = row else {
+        return Ok(false);
+    };
+    if kind != RootKind::Team.as_str() {
+        return Ok(false);
+    }
+    let Some(file) = Path::new(&doc.rel_path).file_name() else {
+        return Ok(false);
+    };
+    let file = file.to_string_lossy();
+    let mut stmt = db.conn().prepare_cached(
+        "SELECT r.path, d.rel_path FROM docs d JOIN roots r ON r.id = d.root_id
+         WHERE d.active = 1 AND r.present = 1 AND r.kind != 'team' AND r.project = ?1
+           AND (d.rel_path = ?2 OR substr(d.rel_path, -length(?3)) = ?3)",
+    )?;
+    let sources = stmt
+        .query_map(
+            rusqlite::params![source_project, file, format!("/{file}")],
+            |r| Ok(Path::new(&r.get::<_, String>(0)?).join(r.get::<_, String>(1)?)),
+        )?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if sources.is_empty() {
+        return Ok(false);
+    }
+    let Ok(copy) = std::fs::read_to_string(doc.abs_path()) else {
+        return Ok(false);
+    };
+    let copy_body = body(&copy);
+    Ok(sources
+        .iter()
+        .any(|p| std::fs::read_to_string(p).is_ok_and(|text| body(&text) == copy_body)))
+}
+
+fn body(text: &str) -> &str {
+    let (_, offset) = crate::markdown::split_frontmatter(text);
+    text.get(offset..).unwrap_or(text).trim()
 }
 
 /// Set frontmatter keys, adding a frontmatter block (with the title) when
