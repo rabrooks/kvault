@@ -10,10 +10,16 @@
 //! because its log line could not be written.
 //!
 //! A result counts as used when, after it was listed and in the same session,
-//! it was fetched with `kvault get`, its file was read or edited by a file
-//! tool, its path appeared in a shell command, or the assistant's text
-//! named it. Use lines are written by the Stop and `PreCompact` hooks from
-//! the transcript, once per (query, result, how).
+//! it was fetched with `kvault get`, its file was read by a file tool, its
+//! path appeared in a shell command that did not only write to it, or the
+//! assistant's text named it. Writing a note is not using it. Use lines are
+//! written by the Stop and `PreCompact` hooks from the transcript, once per
+//! (query, result, how).
+//!
+//! A note the brief listed may have been reached another way: a file the
+//! harness loaded at start names it, or a prompt or a tool's output named it
+//! before the agent first used it. Such a use is logged with its
+//! [`Prior`], and the report does not credit it to the brief.
 
 use std::collections::HashSet;
 use std::io::Write as _;
@@ -68,6 +74,9 @@ pub struct LoggedHit {
     pub path: String,
     /// Absolute path of the file.
     pub file: PathBuf,
+    /// Brief only: a file the harness loaded at session start names it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub known: bool,
 }
 
 /// A line of the log.
@@ -193,6 +202,22 @@ pub struct UseEvent {
     pub from: Source,
     pub id: String,
     pub how: How,
+    /// Brief only: how the session could have reached the note without the
+    /// brief. Absent when the brief is the only way it was named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior: Option<Prior>,
+}
+
+/// How a session came to know of a note other than from the brief.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Prior {
+    /// A file the harness loaded at start (`CLAUDE.md`, `AGENTS.md`,
+    /// `MEMORY.md`) names it or its directory.
+    Pointed,
+    /// A prompt, or the output of a tool call other than kvault, named it
+    /// before the agent first used it.
+    Seen,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -208,7 +233,7 @@ pub enum Source {
 pub enum How {
     /// `kvault get <id>`.
     Get,
-    /// A file tool read or edited the file.
+    /// A file tool read the file.
     File,
     /// A shell command named the file.
     Shell,
@@ -410,7 +435,18 @@ pub fn mark_used(
             .filter(|a| is_after(a.at.as_deref(), at))
             .collect();
         for hit in hits {
-            for how in uses(hit, listed_cwd, &later) {
+            let found = uses(hit, listed_cwd, &later);
+            let Some(first) = found.iter().map(|&(_, i)| i).min() else {
+                continue;
+            };
+            let prior = match from {
+                Source::Query => None,
+                Source::Brief if hit.known => Some(Prior::Pointed),
+                Source::Brief => {
+                    named_before(hit, listed_cwd, &later[..first]).then_some(Prior::Seen)
+                }
+            };
+            for (how, _) in found {
                 if !known.contains(&(at.as_str(), hit.id.as_str(), how)) {
                     new.push(Event::Use(UseEvent {
                         at: now.clone(),
@@ -419,6 +455,7 @@ pub fn mark_used(
                         from,
                         id: hit.id.clone(),
                         how,
+                        prior,
                     }));
                 }
             }
@@ -439,10 +476,10 @@ fn is_after(at: Option<&str>, query_at: &str) -> bool {
     }
 }
 
-/// The ways `later` actions used `hit`, each at most once.
-fn uses(hit: &LoggedHit, cwd: Option<&Path>, later: &[&Action]) -> Vec<How> {
-    let file = hit.file.to_string_lossy();
-    let mut names: Vec<String> = vec![file.clone().into_owned()];
+/// The names a transcript might use for `hit`: its path, from `~`, and
+/// relative to `cwd` when that is long enough not to match by accident.
+fn names(hit: &LoggedHit, cwd: Option<&Path>) -> Vec<String> {
+    let mut names: Vec<String> = vec![hit.file.to_string_lossy().into_owned()];
     if let Some(home) = directories::BaseDirs::new()
         && let Ok(rest) = hit.file.strip_prefix(home.home_dir())
     {
@@ -454,35 +491,81 @@ fn uses(hit: &LoggedHit, cwd: Option<&Path>, later: &[&Action]) -> Vec<How> {
             names.push(rel.into_owned());
         }
     }
+    names
+}
+
+/// The ways `later` actions used `hit`, each once, with the index of the
+/// first action that used it that way.
+fn uses(hit: &LoggedHit, cwd: Option<&Path>, later: &[&Action]) -> Vec<(How, usize)> {
+    let file = hit.file.to_string_lossy();
+    let names = names(hit, cwd);
     let mentions = |text: &str| names.iter().any(|n| text.contains(n.as_str()));
-    let mut found = Vec::new();
-    let mut add = |how| {
-        if !found.contains(&how) {
-            found.push(how);
+    let mut found: Vec<(How, usize)> = Vec::new();
+    let mut add = |how, i| {
+        if !found.iter().any(|&(h, _)| h == how) {
+            found.push((how, i));
         }
     };
-    for a in later {
+    for (i, a) in later.iter().enumerate() {
         match a.kind {
             ActionKind::File => {
                 if a.text == file || names.iter().any(|n| a.text.ends_with(n.as_str())) {
-                    add(How::File);
+                    add(How::File, i);
                 }
             }
             ActionKind::Shell => {
                 if a.text.contains("kvault get") && a.text.contains(hit.id.as_str()) {
-                    add(How::Get);
-                } else if mentions(&a.text) {
-                    add(How::Shell);
+                    add(How::Get, i);
+                } else if names.iter().any(|n| reads_in_shell(&a.text, n)) {
+                    add(How::Shell, i);
                 }
             }
             ActionKind::Said => {
                 if mentions(&a.text) || a.text.contains(&format!("#{}", hit.id)) {
-                    add(How::Cited);
+                    add(How::Cited, i);
                 }
             }
+            ActionKind::Edit | ActionKind::Prompt | ActionKind::Output => {}
         }
     }
     found
+}
+
+/// Whether a prompt or a tool's output in `before` named `hit`.
+fn named_before(hit: &LoggedHit, cwd: Option<&Path>, before: &[&Action]) -> bool {
+    let names = names(hit, cwd);
+    before.iter().any(|a| {
+        matches!(a.kind, ActionKind::Prompt | ActionKind::Output)
+            && names.iter().any(|n| a.text.contains(n.as_str()))
+    })
+}
+
+/// Whether `cmd` names `name` other than only to write to it. Each part
+/// of a compound command is judged alone: a part that edits files in place
+/// (`sed -i`, `perl -i`) writes, as does a name that is the target of `>`,
+/// `>>` or `tee`.
+fn reads_in_shell(cmd: &str, name: &str) -> bool {
+    if !cmd.contains(name) {
+        return false;
+    }
+    cmd.split(['\n', ';', '|', '&'])
+        .filter(|part| part.contains(name))
+        .filter(|part| {
+            !["sed -i", "perl -i", "perl -pi"]
+                .iter()
+                .any(|w| part.contains(w))
+        })
+        .any(|part| {
+            part.match_indices(name).any(|(at, _)| {
+                // The word the name is the tail of: `notes/a.md` inside
+                // `/work/notes/a.md` is judged by what precedes the path.
+                let word = part[..at]
+                    .rfind(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '>'))
+                    .map_or(0, |i| i + 1);
+                let before = part[..word].trim_end_matches(['"', '\'', ' ']);
+                !(before.ends_with('>') || before.ends_with("tee") || before.ends_with("-a"))
+            })
+        })
 }
 
 #[cfg(test)]
@@ -511,11 +594,13 @@ mod tests {
                     id: "aaaa1111".to_owned(),
                     path: "app/notes/plans/replica-sizing.md".to_owned(),
                     file: PathBuf::from("/work/app/notes/plans/replica-sizing.md"),
+                    known: false,
                 },
                 LoggedHit {
                     id: "bbbb2222".to_owned(),
                     path: "app/todo.md".to_owned(),
                     file: PathBuf::from("/work/app/todo.md"),
+                    known: false,
                 },
             ],
         })
@@ -656,6 +741,7 @@ mod tests {
                 id: "cccc3333".to_owned(),
                 path: "other/notes/cost-review.md".to_owned(),
                 file: PathBuf::from("/work/other/notes/cost-review.md"),
+                known: false,
             }],
         });
         append(&path, &[brief]).unwrap();
@@ -680,6 +766,154 @@ mod tests {
         assert_eq!(uses.len(), 1);
         assert_eq!((uses[0].from, uses[0].how), (Source::Brief, How::Get));
         assert_eq!(uses[0].query_at, "2026-11-20T10:00:00Z");
+    }
+
+    fn brief_listing(hits: Vec<LoggedHit>) -> Event {
+        Event::Brief(BriefEvent {
+            at: "2026-11-20T10:00:00Z".to_owned(),
+            version: version(),
+            session: "s1".to_owned(),
+            harness: Some("claude".to_owned()),
+            source: Some("startup".to_owned()),
+            project: Some("app".to_owned()),
+            cwd: Some(PathBuf::from("/work/app")),
+            tokens: 300,
+            docs: 10,
+            chunks: 40,
+            roots: 2,
+            hits,
+        })
+    }
+
+    fn hit(id: &str, file: &str, known: bool) -> LoggedHit {
+        LoggedHit {
+            id: id.to_owned(),
+            path: file.trim_start_matches("/work/").to_owned(),
+            file: PathBuf::from(file),
+            known,
+        }
+    }
+
+    fn logged_uses(path: &Path) -> Vec<(String, How, Option<Prior>)> {
+        read(path)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Use(u) => Some((u.id, u.how, u.prior)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn writing_a_note_is_not_using_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("queries.jsonl");
+        append(&path, &[query("2026-11-20T10:00:00Z", "s1")]).unwrap();
+        let note = "/work/app/notes/plans/replica-sizing.md";
+        let t = Transcript {
+            actions: vec![
+                action("2026-11-20T10:00:01Z", ActionKind::Edit, note),
+                action(
+                    "2026-11-20T10:00:02Z",
+                    ActionKind::Shell,
+                    &format!("cat <<'EOF' > {note}\nnew\nEOF"),
+                ),
+                action(
+                    "2026-11-20T10:00:03Z",
+                    ActionKind::Shell,
+                    &format!("sed -i '' 's/a/b/' {note}"),
+                ),
+                action(
+                    "2026-11-20T10:00:04Z",
+                    ActionKind::Shell,
+                    &format!("echo done | tee -a \"{note}\""),
+                ),
+            ],
+            ..Transcript::default()
+        };
+        mark_used(&path, "s1", None, &t).unwrap();
+        assert!(uses_in(&path).is_empty(), "{:?}", uses_in(&path));
+        assert!(reads_in_shell(
+            &format!("sed -i '' 's/a/b/' x.md && grep -n b {note}"),
+            note
+        ));
+    }
+
+    #[test]
+    fn a_brief_note_reached_another_way_carries_its_prior() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("queries.jsonl");
+        append(
+            &path,
+            &[brief_listing(vec![
+                hit("aaaa1111", "/work/app/notes/pointed-at.md", true),
+                hit("bbbb2222", "/work/app/notes/plans/found-by-grep.md", false),
+                hit("cccc3333", "/work/app/notes/plans/only-in-brief.md", false),
+                hit(
+                    "dddd4444",
+                    "/work/app/notes/plans/named-in-prompt.md",
+                    false,
+                ),
+            ])],
+        )
+        .unwrap();
+        let t = Transcript {
+            actions: vec![
+                action(
+                    "2026-11-20T10:00:01Z",
+                    ActionKind::Prompt,
+                    "Pick up from notes/plans/named-in-prompt.md please",
+                ),
+                action(
+                    "2026-11-20T10:00:02Z",
+                    ActionKind::Shell,
+                    "grep -rl sizing notes",
+                ),
+                action(
+                    "2026-11-20T10:00:03Z",
+                    ActionKind::Output,
+                    "notes/plans/found-by-grep.md",
+                ),
+                action(
+                    "2026-11-20T10:00:04Z",
+                    ActionKind::File,
+                    "/work/app/notes/pointed-at.md",
+                ),
+                action(
+                    "2026-11-20T10:00:05Z",
+                    ActionKind::File,
+                    "/work/app/notes/plans/found-by-grep.md",
+                ),
+                action(
+                    "2026-11-20T10:00:06Z",
+                    ActionKind::File,
+                    "/work/app/notes/plans/only-in-brief.md",
+                ),
+                action(
+                    "2026-11-20T10:00:07Z",
+                    ActionKind::File,
+                    "/work/app/notes/plans/named-in-prompt.md",
+                ),
+                // Named in output after the first use: still the brief's.
+                action(
+                    "2026-11-20T10:00:08Z",
+                    ActionKind::Output,
+                    "notes/plans/only-in-brief.md",
+                ),
+            ],
+            ..Transcript::default()
+        };
+        mark_used(&path, "s1", Some(Path::new("/work/app")), &t).unwrap();
+        assert_eq!(
+            logged_uses(&path),
+            vec![
+                ("aaaa1111".to_owned(), How::File, Some(Prior::Pointed)),
+                ("bbbb2222".to_owned(), How::File, Some(Prior::Seen)),
+                ("cccc3333".to_owned(), How::File, None),
+                ("dddd4444".to_owned(), How::File, Some(Prior::Seen)),
+            ]
+        );
     }
 
     #[test]

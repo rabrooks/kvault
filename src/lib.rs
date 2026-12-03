@@ -37,6 +37,7 @@ pub mod brief;
 pub mod capture;
 pub mod cli;
 pub mod config;
+pub mod context;
 pub mod error;
 pub mod get;
 pub mod hooks;

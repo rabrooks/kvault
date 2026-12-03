@@ -281,6 +281,7 @@ fn brief_detects_the_project_and_fits_its_limits() {
         cwd,
         budget,
         recent_days: 14,
+        skip: Vec::new(),
     };
     let text = brief::run(&fx.store, &opts(fx.base.join("proj-a/notes/sub"), 2000)).unwrap();
     let header = text.lines().next().unwrap();
@@ -377,6 +378,7 @@ fn session_notes_elsewhere_are_not_related_by_their_shared_tag() {
         cwd: fx.base.join("proj-a"),
         budget: 2000,
         recent_days: 14,
+        skip: Vec::new(),
     };
     let text = brief::run(&fx.store, &opts).unwrap();
     assert!(

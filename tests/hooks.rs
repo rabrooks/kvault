@@ -406,7 +406,9 @@ fn briefs_and_sessions_are_logged_and_report_summarises_them() {
         "{text}"
     );
     assert!(
-        text.contains("0 searched (0%), 0 used a result (0%), 1 used a note from the brief (100%)"),
+        text.contains(
+            "0 searched (0%), 0 used a result (0%), 1 used a note only the brief named (100%)"
+        ),
         "{text}"
     );
     assert!(text.contains("uses      brief:file 1"), "{text}");
@@ -991,4 +993,37 @@ fn opencode_queries_carry_the_session_from_opencode_session_id() {
         .find(|l| l["event"] == "query")
         .unwrap();
     assert_eq!(q["harness"], "opencode");
+}
+
+/// The model already has the instruction files of its working directory:
+/// the brief does not list them, and a note one of them names is logged as
+/// pointed to, so the report does not credit the brief for it.
+#[test]
+fn the_brief_skips_loaded_files_and_marks_notes_they_name() {
+    let e = env(None);
+    let cwd = e.fx.base.join("proj-a/notes");
+    let arch = std::fs::canonicalize(cwd.join("sub/arch.md")).unwrap();
+    write(
+        &cwd.join("CLAUDE.md"),
+        &format!(
+            "# Rules\n\nRead {} before changing storage.\n",
+            arch.display()
+        ),
+    );
+    let start =
+        serde_json::json!({"session_id":"sess-0003","cwd":cwd,"source":"startup"}).to_string();
+    let v = e.hook("session-start", &start);
+    let ctx = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(!ctx.contains("CLAUDE.md"), "{ctx}");
+    let log = query_log(&e);
+    let hits = log[0]["hits"].as_array().unwrap();
+    let known: Vec<&str> = hits
+        .iter()
+        .filter(|h| h["known"] == true)
+        .map(|h| h["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(known.len(), 1, "{hits:?}");
+    assert!(known[0].ends_with("sub/arch.md"), "{known:?}");
 }

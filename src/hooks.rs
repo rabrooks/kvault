@@ -25,6 +25,7 @@ use crate::brief::{self, BriefOptions};
 use crate::capture::{self, CaptureInput};
 use crate::cli::{Harness, HookArgs, HookEvent};
 use crate::config::Config;
+use crate::context::Loaded;
 use crate::error::{Error, Result};
 use crate::index::{self, IndexOptions};
 use crate::pack::{ByteHeuristic, TokenCounter};
@@ -208,12 +209,14 @@ fn session_start(
         // A stale brief beats none.
         log(HookEvent::SessionStart, &format!("index: {e:#}"));
     }
+    let loaded = Loaded::for_session(cwd, input.harness);
     let brief = brief::build(
         store,
         &BriefOptions {
             cwd: cwd.to_path_buf(),
             budget: config.brief.budget,
             recent_days: config.brief.recent_days,
+            skip: loaded.paths(),
         },
     )?;
     if brief.text.trim().is_empty() {
@@ -238,6 +241,7 @@ fn session_start(
                 .items
                 .into_iter()
                 .map(|i| querylog::LoggedHit {
+                    known: loaded.points_to(&i.file),
                     id: i.id,
                     path: i.path,
                     file: i.file,

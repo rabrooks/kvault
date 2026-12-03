@@ -13,7 +13,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::error::Result;
-use crate::querylog::{self, Event, How, Source};
+use crate::querylog::{self, Event, How, Prior, Source};
 
 /// Counts and rates over the events of a period.
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -48,8 +48,12 @@ pub struct Sessions {
     pub searched: usize,
     /// Sessions that used a note a query listed.
     pub used_a_result: usize,
-    /// Sessions that used a note the brief listed.
+    /// Sessions that used a note only the brief had named to them.
     pub followed_the_brief: usize,
+    /// Sessions that used a note the brief listed but that something else
+    /// had named too (a loaded instruction file, a prompt, a tool's output),
+    /// and no note that only the brief had named.
+    pub brief_note_reached_otherwise: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -137,7 +141,7 @@ pub fn summarize(events: &[Event], hook_errors: usize) -> Summary {
     let mut versions = BTreeSet::new();
     let (mut briefed, mut completed, mut searched) =
         (HashSet::new(), HashSet::new(), HashSet::new());
-    let (mut used, mut followed) = (HashSet::new(), HashSet::new());
+    let (mut used, mut followed, mut otherwise) = (HashSet::new(), HashSet::new(), HashSet::new());
     let mut used_queries: HashSet<(&str, &str)> = HashSet::new();
     let (mut recall_tokens, mut millis) = (Vec::new(), Vec::new());
     let (mut brief_tokens, mut brief_items) = (Vec::new(), Vec::new());
@@ -150,8 +154,11 @@ pub fn summarize(events: &[Event], hook_errors: usize) -> Summary {
                         used.insert(u.session.as_str());
                         used_queries.insert((u.session.as_str(), u.query_at.as_str()));
                     }
-                    Source::Brief => {
+                    Source::Brief if u.prior.is_none() => {
                         followed.insert(u.session.as_str());
+                    }
+                    Source::Brief => {
+                        otherwise.insert(u.session.as_str());
                     }
                 }
             }
@@ -201,24 +208,18 @@ pub fn summarize(events: &[Event], hook_errors: usize) -> Summary {
             }
         }
     }
-    s.queries.with_a_used_result = events
-        .iter()
-        .filter(|e| match e {
-            Event::Query(q) => q
-                .session
-                .as_deref()
-                .is_some_and(|id| used_queries.contains(&(id, q.at.as_str()))),
-            _ => false,
-        })
-        .count();
+    s.queries.with_a_used_result = queries_used(events, &used_queries);
     s.versions = versions.into_iter().collect();
     s.sessions = Sessions {
-        seen: distinct(&[&briefed, &completed, &searched, &used, &followed]),
+        seen: distinct(&[
+            &briefed, &completed, &searched, &used, &followed, &otherwise,
+        ]),
         briefed: briefed.len(),
         completed: completed.len(),
         searched: searched.len(),
         used_a_result: used.len(),
         followed_the_brief: followed.len(),
+        brief_note_reached_otherwise: otherwise.difference(&followed).count(),
     };
     s.queries.recall_tokens_p50 = percentile(&mut recall_tokens, 50);
     s.queries.ms_p50 = percentile(&mut millis, 50);
@@ -226,6 +227,20 @@ pub fn summarize(events: &[Event], hook_errors: usize) -> Summary {
     s.briefs.tokens_p50 = percentile(&mut brief_tokens, 50);
     s.briefs.items_p50 = percentile(&mut brief_items, 50);
     s
+}
+
+/// In-session queries one of whose results was used, by (session, query time).
+fn queries_used(events: &[Event], used: &HashSet<(&str, &str)>) -> usize {
+    events
+        .iter()
+        .filter(|e| match e {
+            Event::Query(q) => q
+                .session
+                .as_deref()
+                .is_some_and(|id| used.contains(&(id, q.at.as_str()))),
+            _ => false,
+        })
+        .count()
 }
 
 /// `query:get`, `brief:file`, …: what listed the note and how it was used.
@@ -240,7 +255,11 @@ fn use_key(u: &querylog::UseEvent) -> String {
         How::Shell => "shell",
         How::Cited => "cited",
     };
-    format!("{from}:{how}")
+    match u.prior {
+        None => format!("{from}:{how}"),
+        Some(Prior::Pointed) => format!("{from}:{how}+pointed"),
+        Some(Prior::Seen) => format!("{from}:{how}+seen"),
+    }
 }
 
 /// Lines of the hook log at or after `since`; each line starts with its time.
@@ -313,7 +332,7 @@ impl Summary {
         let base = se.seen;
         let _ = writeln!(
             out,
-            "          {} searched ({}), {} used a result ({}), {} used a note from the brief ({})",
+            "          {} searched ({}), {} used a result ({}), {} used a note only the brief named ({})",
             se.searched,
             share(se.searched, base),
             se.used_a_result,
@@ -321,6 +340,13 @@ impl Summary {
             se.followed_the_brief,
             share(se.followed_the_brief, base)
         );
+        if se.brief_note_reached_otherwise > 0 {
+            let _ = writeln!(
+                out,
+                "          {} more used a brief note that a loaded file, a prompt or a tool had already named",
+                se.brief_note_reached_otherwise
+            );
+        }
         let _ = writeln!(
             out,
             "queries   {} ({} recall, {} search; {} outside a session)",
@@ -409,6 +435,7 @@ mod tests {
 {"event":"use","at":"2026-11-20T10:04:00Z","session":"s1","query_at":"2026-11-20T10:01:00Z","from":"query","id":"aaaa1111","how":"get"}
 {"event":"use","at":"2026-11-20T10:04:00Z","session":"s1","query_at":"2026-11-20T10:01:00Z","from":"query","id":"aaaa1111","how":"cited"}
 {"event":"use","at":"2026-11-20T10:04:00Z","session":"s1","query_at":"2026-11-20T10:00:00Z","from":"brief","id":"cccc3333","how":"file"}
+{"event":"use","at":"2026-11-20T11:04:00Z","session":"s2","query_at":"2026-11-20T11:00:00Z","from":"brief","id":"dddd4444","how":"shell","prior":"pointed"}
 "#;
         text.lines()
             .filter(|l| !l.is_empty())
@@ -447,6 +474,7 @@ mod tests {
                 searched: 1,
                 used_a_result: 1,
                 followed_the_brief: 1,
+                brief_note_reached_otherwise: 1,
             }
         );
         let q = &s.queries;
@@ -462,6 +490,12 @@ mod tests {
         assert_eq!(s.uses["query:get"], 1);
         assert_eq!(s.uses["query:cited"], 1);
         assert_eq!(s.uses["brief:file"], 1);
+        assert_eq!(s.uses["brief:shell+pointed"], 1);
+        assert!(
+            s.render().contains("1 more used a brief note"),
+            "{}",
+            s.render()
+        );
         assert_eq!(s.corpus.unwrap().docs, 101);
         assert_eq!(s.versions, vec!["0.2.0".to_owned()]);
         assert_eq!(s.hook_errors, 2);
@@ -482,7 +516,7 @@ mod tests {
     #[test]
     fn period_filter_and_empty_log() {
         let later = in_period(events(), Some("2026-11-20T10:30:00Z"));
-        assert_eq!(later.len(), 2);
+        assert_eq!(later.len(), 3);
         let s = summarize(&[], 0);
         assert_eq!(s, Summary::default());
         assert!(s.render().contains("queries   0 ("));

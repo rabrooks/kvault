@@ -37,6 +37,9 @@ pub struct BriefOptions {
     pub cwd: std::path::PathBuf,
     pub budget: usize,
     pub recent_days: u32,
+    /// Files the harness has already put in front of the model, canonical:
+    /// listing them would spend the budget on what it has read.
+    pub skip: Vec<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,7 +122,7 @@ pub fn build(store: &Store, opts: &BriefOptions) -> Result<Brief> {
     for (section, docs) in &sections {
         let docs: Vec<&Doc> = docs
             .iter()
-            .filter(|d| !seen.contains(&d.r.doc_id))
+            .filter(|d| !seen.contains(&d.r.doc_id) && !is_skipped(&opts.skip, &d.r.abs_path()))
             .collect();
         let firsts = first_chunks(store, &docs)?;
         for d in docs {
@@ -168,6 +171,11 @@ pub fn build(store: &Store, opts: &BriefOptions) -> Result<Brief> {
         project,
         items,
     })
+}
+
+fn is_skipped(skip: &[std::path::PathBuf], file: &Path) -> bool {
+    !skip.is_empty()
+        && skip.contains(&std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf()))
 }
 
 /// `# kvault: <project> (N notes, M memory facts, indexed 3m ago)`. Counts
