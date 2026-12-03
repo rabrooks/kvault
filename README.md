@@ -456,8 +456,13 @@ kvault team unshare <id|path|key>        remove from the store
 ```
 
 Notes are stored as `<project>/<file>.md`, or `_global/<file>.md` for every project, and are
-stamped with `author`, `source_project` and `shared_at`. Sharing is a person's decision: an
-agent proposes with `--propose`, and a person approves the upload. Before uploading, kvault
+stamped with `author`, `source_project` and `shared_at`. Sharing is a person's decision. The
+skill tells agents to propose only notes a teammate would reuse (decisions with their why,
+costly gotchas, how-tos for shared infrastructure), to show the key and text from
+`--propose`, and to upload only after you say yes to that note. In Claude Code the skill
+pre-approves `kvault team share --propose` but not `kvault team share` or `unshare`, so an
+upload always asks for permission first. pi and opencode have no such prompt; there the
+rule rests on the skill text. Before uploading, kvault
 refuses a note that looks like it holds a credential (cloud keys, tokens, private keys).
 Every write is conditional on the version the mirror last saw. If someone else changed or
 added that key first, the write is refused: run `kvault team sync`, read their version,

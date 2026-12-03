@@ -1,7 +1,7 @@
 ---
 name: kvault
 description: Search and save long-term notes and memories across projects. Use before answering "what did we decide", "have I seen this before", or "where is X documented", and to save a durable decision.
-allowed-tools: Bash(kvault *)
+allowed-tools: Bash(kvault recall *), Bash(kvault search *), Bash(kvault get *), Bash(kvault add *), Bash(kvault list *), Bash(kvault index *), Bash(kvault index), Bash(kvault status), Bash(kvault brief *), Bash(kvault team sync *), Bash(kvault team sync), Bash(kvault team share --propose *)
 ---
 
 # kvault
@@ -61,8 +61,36 @@ one line of claim then detail. Session notes (`kind: session`) are written
 automatically on every stop; promote anything durable out of them with `add`, do
 not edit them.
 
+## Propose sharing with the team
+
+Only when the user's config has a `[team]` table (`kvault team sync` errors otherwise).
+Notes under a `team` root were shared by a person; their `author` says who.
+
+Propose a share when a note would save a teammate the same work: a decision with its why,
+a gotcha that cost real time, a how-to for shared infrastructure. Do not propose personal
+preferences, session notes, half-finished plans, or anything with customer data, names of
+private individuals, or credentials. Propose once, at a natural stopping point, not for
+every note.
+
+```
+kvault team share --propose <id|path> [--project <p> | --global]
+```
+
+`--propose` comes first and uploads nothing: it prints the key (`<project>/<file>.md`) and
+the exact text that would go up. Show the user the key and a one-line summary of why, and
+ask. Share only after the user says yes in this conversation, by running the same command
+without `--propose`. Never share or `unshare` on your own judgment. A yes covers that one
+note only. `--global` is for notes useful in every project; ask before using it.
+
+If the share is refused because the note may hold a secret, tell the user which line and
+let them edit it; do not rewrite it to get past the check. If it is refused because the
+key changed in the team store, run `kvault team sync`, read the team version with
+`kvault get`, and tell the user what differs before proposing again.
+
 ## Housekeeping
 
 - `kvault index` after bulk edits outside Claude Code; hooks run it otherwise.
 - `kvault list --project <p> --recent 7` to see what changed lately.
 - `kvault status` when results look empty.
+- `kvault team sync` when a teammate says they just shared something; sessions
+  otherwise sync in the background at start.
