@@ -102,7 +102,7 @@ pub fn run(store: &Store, opts: &BriefOptions) -> Result<String> {
 pub fn build(store: &Store, opts: &BriefOptions) -> Result<Brief> {
     let project = project_for(store, &opts.cwd)?;
     let header = header(store, project.as_deref())?;
-    let footer = "Search: `kvault recall \"<q>\" --budget 1500` · Read: `kvault get <id>` · Save: `kvault add`\n";
+    let footer = "Search: `kvault recall \"<q>\" \"<q reworded>\" --budget 1500` · Read: `kvault get <id>` · Save: `kvault add`\n";
 
     // Sections in the order they print, which is also the reverse of the
     // order they are shed: related first, then recent, then pinned.

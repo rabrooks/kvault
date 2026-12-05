@@ -474,6 +474,7 @@ fn search(args: &SearchArgs) -> kvault::Result<()> {
             NewQuery {
                 command: "search",
                 query: &args.query,
+                phrasings: Vec::new(),
                 project: args.project.as_deref(),
                 budget: None,
                 total: result.candidates,
@@ -489,6 +490,7 @@ fn search(args: &SearchArgs) -> kvault::Result<()> {
                         path: h.display_path.clone(),
                         file: h.doc().abs_path(),
                         known: false,
+                        found_by: Vec::new(),
                     })
                     .collect(),
             },
@@ -499,18 +501,18 @@ fn search(args: &SearchArgs) -> kvault::Result<()> {
 }
 
 fn recall(
-    query: &str,
+    given: &[String],
     budget: usize,
     project: Option<&str>,
     format: RecallFormat,
 ) -> kvault::Result<()> {
+    let phrasings = kvault::recall::phrasings(given)?;
     let store = open_store()?;
-    let raw = query;
-    let query = Query::parse(raw);
+    let queries: Vec<Query> = phrasings.iter().map(|p| Query::parse(p)).collect();
     let started = std::time::Instant::now();
-    let result = kvault::recall::run(
+    let result = kvault::recall::run_phrasings(
         &store,
-        &query,
+        &queries,
         &RecallOptions {
             budget,
             project: project.map(str::to_owned),
@@ -523,7 +525,12 @@ fn recall(
             &config,
             NewQuery {
                 command: "recall",
-                query: raw,
+                query: &result.query,
+                phrasings: if result.phrasings.len() > 1 {
+                    result.phrasings.clone()
+                } else {
+                    Vec::new()
+                },
                 project,
                 budget: Some(budget),
                 total: result.total,
@@ -539,6 +546,7 @@ fn recall(
                         path: e.path.clone(),
                         file: e.abs_path.clone(),
                         known: false,
+                        found_by: e.found_by.clone(),
                     })
                     .collect(),
             },

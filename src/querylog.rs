@@ -82,6 +82,10 @@ pub struct LoggedHit {
     /// Brief only: a file the harness loaded at session start names it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub known: bool,
+    /// A `recall` of several phrasings only: which of them found it, as
+    /// indices into the query's `phrasings`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub found_by: Vec<usize>,
 }
 
 /// A line of the log.
@@ -224,7 +228,12 @@ pub struct QueryEvent {
     pub version: Option<String>,
     /// `search` or `recall`.
     pub command: String,
+    /// The query; for a `recall` of several phrasings, the first of them.
     pub query: String,
+    /// `recall` only: every phrasing, the first included, when there were
+    /// several. Absent for one phrasing, and in older logs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phrasings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     /// `recall` only.
@@ -273,6 +282,11 @@ pub struct UseEvent {
     /// brief. Absent when the brief is the only way it was named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior: Option<Prior>,
+    /// A `recall` of several phrasings only: which of them found the note,
+    /// copied from the query line so the use line answers on its own
+    /// whether the extra phrasings earned their cost.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub found_by: Vec<usize>,
 }
 
 /// How a session came to know of a note other than from the brief.
@@ -314,6 +328,8 @@ pub enum How {
 pub struct NewQuery<'a> {
     pub command: &'a str,
     pub query: &'a str,
+    /// Every phrasing when there were several; empty otherwise.
+    pub phrasings: Vec<String>,
     pub project: Option<&'a str>,
     pub budget: Option<usize>,
     pub total: usize,
@@ -346,6 +362,7 @@ pub fn record(config: &Config, q: NewQuery<'_>) {
         version: version(),
         command: q.command.to_owned(),
         query: q.query.to_owned(),
+        phrasings: q.phrasings,
         project: q.project.map(str::to_owned),
         budget: q.budget,
         cwd: std::env::current_dir().ok(),
@@ -549,6 +566,7 @@ pub fn mark_used(
                         id: hit.id.clone(),
                         how,
                         prior,
+                        found_by: hit.found_by.clone(),
                     }));
                 }
             }
@@ -672,6 +690,7 @@ mod tests {
             version: version(),
             command: "recall".to_owned(),
             query: "replica sku".to_owned(),
+            phrasings: Vec::new(),
             project: None,
             budget: Some(1500),
             cwd: Some(PathBuf::from("/work/app")),
@@ -688,12 +707,14 @@ mod tests {
                     path: "app/notes/plans/replica-sizing.md".to_owned(),
                     file: PathBuf::from("/work/app/notes/plans/replica-sizing.md"),
                     known: false,
+                    found_by: Vec::new(),
                 },
                 LoggedHit {
                     id: "bbbb2222".to_owned(),
                     path: "app/todo.md".to_owned(),
                     file: PathBuf::from("/work/app/todo.md"),
                     known: false,
+                    found_by: Vec::new(),
                 },
             ],
         })
@@ -746,6 +767,33 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn lines_from_before_phrasings_still_parse() {
+        let old: Event = serde_json::from_str(
+            r#"{"event":"query","at":"2026-11-20T10:01:00Z","version":"0.5.0","command":"recall","query":"q","session":"s1","total":1,"hits":[{"id":"aaaa1111","path":"p/a.md","file":"/work/p/a.md"}]}"#,
+        )
+        .unwrap();
+        let Event::Query(q) = old else {
+            panic!("{old:?}")
+        };
+        assert!(q.phrasings.is_empty());
+        assert!(q.hits[0].found_by.is_empty());
+        let used: Event = serde_json::from_str(
+            r#"{"event":"use","at":"2026-11-20T10:04:00Z","session":"s1","query_at":"2026-11-20T10:01:00Z","from":"query","id":"aaaa1111","how":"get"}"#,
+        )
+        .unwrap();
+        let Event::Use(u) = used else {
+            panic!("{used:?}")
+        };
+        assert!(u.found_by.is_empty());
+        // And a line written today for one phrasing reads exactly as before.
+        let line = serde_json::to_string(&query("2026-11-20T10:00:00Z", "s1")).unwrap();
+        assert!(
+            !line.contains("phrasings") && !line.contains("found_by"),
+            "{line}"
+        );
     }
 
     #[test]
@@ -835,6 +883,7 @@ mod tests {
                 path: "other/notes/cost-review.md".to_owned(),
                 file: PathBuf::from("/work/other/notes/cost-review.md"),
                 known: false,
+                found_by: Vec::new(),
             }],
         });
         append(&path, &[brief]).unwrap();
@@ -884,6 +933,7 @@ mod tests {
             path: file.trim_start_matches("/work/").to_owned(),
             file: PathBuf::from(file),
             known,
+            found_by: Vec::new(),
         }
     }
 

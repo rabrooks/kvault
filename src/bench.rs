@@ -16,6 +16,15 @@
 //! The baseline is what an agent would do without kvault: case-insensitive
 //! grep over every indexed file, ranking files by how many query words they
 //! contain and then by total occurrences.
+//!
+//! A case whose `query` is a list is a paraphrase set: several wordings of
+//! one question, searched together as `recall "a" "b" "c"` searches them.
+//! Paraphrase sets are scored apart from the single queries, so the main
+//! table keeps meaning what it meant, in three rows: each set searched
+//! together (`together`); each set's first wording on its own (`first`),
+//! what an agent sending only the user's words gets; and every wording of
+//! every set on its own (`alone`). The grep baseline covers single queries
+//! only.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -31,10 +40,41 @@ use crate::store::Store;
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct Case {
-    pub query: String,
+    pub query: CaseQuery,
     pub expected: Vec<String>,
     #[serde(default)]
     pub note: String,
+}
+
+/// One query, or several phrasings of one question.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum CaseQuery {
+    One(String),
+    Several(Vec<String>),
+}
+
+impl Case {
+    /// The wordings to search, at least one.
+    #[must_use]
+    pub fn phrasings(&self) -> &[String] {
+        match &self.query {
+            CaseQuery::One(q) => std::slice::from_ref(q),
+            CaseQuery::Several(qs) => qs,
+        }
+    }
+
+    /// A paraphrase set rather than a single query.
+    #[must_use]
+    pub fn is_set(&self) -> bool {
+        matches!(self.query, CaseQuery::Several(_))
+    }
+
+    /// The case as printed: the query, or its phrasings joined by ` / `.
+    #[must_use]
+    pub fn label(&self) -> String {
+        self.phrasings().join(" / ")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -109,8 +149,23 @@ pub struct System {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
+    /// Single queries.
     pub kvault: System,
     pub baseline: Option<System>,
+    /// Paraphrase sets, scored three ways; `None` when the file has none.
+    pub paraphrase: Option<Paraphrase>,
+}
+
+/// Paraphrase sets scored three ways.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Paraphrase {
+    /// Each set's wordings searched together.
+    pub together: System,
+    /// Each set's first wording searched alone: what an agent that sends
+    /// only the user's words gets.
+    pub first: System,
+    /// Every wording of every set searched alone.
+    pub alone: System,
 }
 
 /// Parse a JSON-lines query file. Blank lines and `#` comments are skipped.
@@ -127,6 +182,13 @@ pub fn load(path: &Path) -> Result<Vec<Case>> {
         }
         let case: Case = serde_json::from_str(line)
             .map_err(|e| Error::Other(anyhow::anyhow!("{}:{}: {e}", path.display(), i + 1)))?;
+        if case.phrasings().is_empty() {
+            return Err(Error::Other(anyhow::anyhow!(
+                "{}:{}: a paraphrase set needs at least one phrasing",
+                path.display(),
+                i + 1
+            )));
+        }
         cases.push(case);
     }
     if cases.is_empty() {
@@ -303,20 +365,69 @@ fn metrics(all: &[CaseResult]) -> Metrics {
 /// # Errors
 /// Returns an error if a search fails.
 pub fn run(store: &Store, cases: &[Case], opts: &BenchOptions) -> Result<Report> {
-    let search_opts = SearchOptions {
-        limit: opts.limit,
-        ..SearchOptions::default()
+    let (sets, singles): (Vec<&Case>, Vec<&Case>) = cases.iter().partition(|c| c.is_set());
+    let kvault = score_system(store, "kvault", &singles, opts)?;
+    let baseline = if opts.baseline {
+        Some(grep_baseline(store, &singles, opts.limit)?)
+    } else {
+        None
     };
+    let paraphrase = if sets.is_empty() {
+        None
+    } else {
+        let single = |c: &Case, p: &String| Case {
+            query: CaseQuery::One(p.clone()),
+            expected: c.expected.clone(),
+            note: c.note.clone(),
+        };
+        let first: Vec<Case> = sets.iter().map(|c| single(c, &c.phrasings()[0])).collect();
+        let alone: Vec<Case> = sets
+            .iter()
+            .flat_map(|c| c.phrasings().iter().map(|p| single(c, p)))
+            .collect();
+        Some(Paraphrase {
+            together: score_system(store, "together", &sets, opts)?,
+            first: score_system(store, "first", &first.iter().collect::<Vec<_>>(), opts)?,
+            alone: score_system(store, "alone", &alone.iter().collect::<Vec<_>>(), opts)?,
+        })
+    };
+    Ok(Report {
+        kvault,
+        baseline,
+        paraphrase,
+    })
+}
+
+/// Rank each case with `search` (several phrasings fused, as `recall`
+/// fuses them) and check what `recall` prints for it.
+fn score_system(
+    store: &Store,
+    name: &'static str,
+    cases: &[&Case],
+    opts: &BenchOptions,
+) -> Result<System> {
     let mut results = Vec::with_capacity(cases.len());
     let mut recall_tokens = 0usize;
     for case in cases {
-        let query = Query::parse(&case.query);
+        let queries: Vec<Query> = case.phrasings().iter().map(|p| Query::parse(p)).collect();
+        // Several phrasings are fused over as many hits each as `recall`
+        // fuses, since how deep each list goes changes the fused order.
+        let search_opts = SearchOptions {
+            limit: if queries.len() > 1 {
+                recall::COUNT_LIMIT
+            } else {
+                opts.limit
+            },
+            ..SearchOptions::default()
+        };
         let start = Instant::now();
-        let res = search::run(store, &query, &search_opts)?;
+        let res = search::run_phrasings(store, &queries, &search_opts)?;
         let millis = start.elapsed().as_secs_f64() * 1000.0;
         let returned: Vec<Returned> = res
             .hits
             .iter()
+            .take(opts.limit)
+            .map(|h| &h.hit)
             .map(|h| Returned {
                 paths: hit_paths(
                     &h.doc().root_path,
@@ -326,11 +437,11 @@ pub fn run(store: &Store, cases: &[Case], opts: &BenchOptions) -> Result<Report>
                 heading_path: h.chunk.heading_path.clone(),
             })
             .collect();
-        let mut result = score_case(&case.query, &case.expected, &returned, millis);
+        let mut result = score_case(&case.label(), &case.expected, &returned, millis);
         // Outside the timed region: latency is the search's alone.
-        let packed = recall::run(
+        let packed = recall::run_phrasings(
             store,
-            &query,
+            &queries,
             &RecallOptions {
                 budget: RECALL_BUDGET,
                 project: None,
@@ -351,21 +462,15 @@ pub fn run(store: &Store, cases: &[Case], opts: &BenchOptions) -> Result<Report>
         results.iter().filter(|c| c.answerable && c.quiet).count() as f64
             / answerable.max(1) as f64,
     );
-    let kvault = System {
-        name: "kvault",
+    Ok(System {
+        name,
         metrics: Metrics {
             recall_tokens: Some(mean_tokens),
             weak: Some(weak),
             ..metrics(&results)
         },
         cases: results,
-    };
-    let baseline = if opts.baseline {
-        Some(grep_baseline(store, cases, opts.limit)?)
-    } else {
-        None
-    };
-    Ok(Report { kvault, baseline })
+    })
 }
 
 struct GrepFile {
@@ -400,11 +505,11 @@ fn grep_corpus(store: &Store) -> Result<Vec<GrepFile>> {
 /// what `rg -i` plus a sort by match count gives. Files are read inside the
 /// timed region, as `rg` would read them, so the latency is comparable to
 /// kvault's, which includes its index reads.
-fn grep_baseline(store: &Store, cases: &[Case], limit: usize) -> Result<System> {
+fn grep_baseline(store: &Store, cases: &[&Case], limit: usize) -> Result<System> {
     let corpus = grep_corpus(store)?;
     let mut results = Vec::with_capacity(cases.len());
     for case in cases {
-        let words = Query::parse(&case.query).words();
+        let words = Query::parse(&case.label()).words();
         let start = Instant::now();
         let mut scored: Vec<(usize, usize, &GrepFile)> = corpus
             .iter()
@@ -436,7 +541,7 @@ fn grep_baseline(store: &Store, cases: &[Case], limit: usize) -> Result<System> 
                 heading_path: String::new(),
             })
             .collect();
-        results.push(score_case(&case.query, &case.expected, &returned, millis));
+        results.push(score_case(&case.label(), &case.expected, &returned, millis));
     }
     Ok(System {
         name: "grep",
@@ -469,7 +574,19 @@ impl Report {
             "weak",
             "quiet"
         );
-        for sys in std::iter::once(&self.kvault).chain(self.baseline.as_ref()) {
+        let sets = self
+            .paraphrase
+            .as_ref()
+            .map(|p| [&p.together, &p.first, &p.alone]);
+        let singles = std::iter::once(&self.kvault).chain(self.baseline.as_ref());
+        for (i, sys) in singles
+            .clone()
+            .chain(sets.into_iter().flatten())
+            .enumerate()
+        {
+            if i == 1 + usize::from(self.baseline.is_some()) {
+                let _ = writeln!(out, "paraphrase sets:");
+            }
             let m = &sys.metrics;
             let sec5 = m
                 .sec5
@@ -494,13 +611,13 @@ impl Report {
             );
         }
         if verbose {
-            for sys in std::iter::once(&self.kvault).chain(self.baseline.as_ref()) {
+            for sys in singles.chain(sets.into_iter().flatten()) {
                 for c in &sys.cases {
                     let share = c
                         .coverage
                         .map_or("-".to_owned(), |v| format!("{:.0}%", v * 100.0));
                     if !c.answerable {
-                        if sys.name == "kvault" && !c.quiet {
+                        if sys.name != "grep" && !c.quiet {
                             let _ = writeln!(
                                 out,
                                 "{:<9} {:<7} {:?}  has {share} of the query  top: {}",

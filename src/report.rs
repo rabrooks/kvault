@@ -29,6 +29,9 @@ pub struct Summary {
     pub prompts: Prompts,
     /// Listed notes that were then used, by what listed them and how.
     pub uses: BTreeMap<String, usize>,
+    /// Notes a `recall` of several phrasings listed and the session then
+    /// used, by which phrasings had found them.
+    pub phrasing_uses: PhrasingUses,
     /// Size of the index at the last brief of the period.
     pub corpus: Option<Corpus>,
     /// Lines in the hook log for the period: each is a hook that failed.
@@ -67,6 +70,8 @@ pub struct Queries {
     pub no_hits: usize,
     /// `recall` replies that were a weak match.
     pub weak: usize,
+    /// `recall` queries that sent several phrasings.
+    pub phrased: usize,
     /// In-session queries one of whose results was then used.
     pub with_a_used_result: usize,
     /// In-session queries, the denominator for the line above.
@@ -78,6 +83,20 @@ pub struct Queries {
     /// `recall` queries by the share of the query the top hits contained:
     /// under 45%, 45 to 69%, 70% and over.
     pub coverage_bands: [usize; 3],
+}
+
+/// Used notes from `recall` queries of several phrasings, each counted
+/// once per query whatever the number of ways it was used. The extra
+/// phrasings earn their cost by `later_only`: notes the first phrasing,
+/// the one an agent would have sent alone, did not find.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct PhrasingUses {
+    /// Found by the first phrasing and no other.
+    pub first_only: usize,
+    /// Found by more than one phrasing.
+    pub several: usize,
+    /// Found by one phrasing after the first, and not by the first.
+    pub later_only: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
@@ -173,6 +192,7 @@ pub fn summarize(events: &[Event], hook_errors: usize) -> Summary {
         (HashSet::new(), HashSet::new(), HashSet::new());
     let (mut used, mut followed, mut otherwise) = (HashSet::new(), HashSet::new(), HashSet::new());
     let mut used_queries: HashSet<(&str, &str)> = HashSet::new();
+    let mut phrased_uses: HashSet<(&str, &str, &str)> = HashSet::new();
     let (mut recall_tokens, mut millis) = (Vec::new(), Vec::new());
     let (mut brief_tokens, mut brief_items) = (Vec::new(), Vec::new());
     for e in events {
@@ -183,6 +203,15 @@ pub fn summarize(events: &[Event], hook_errors: usize) -> Summary {
                     Source::Query => {
                         used.insert(u.session.as_str());
                         used_queries.insert((u.session.as_str(), u.query_at.as_str()));
+                        let first = (u.session.as_str(), u.query_at.as_str(), u.id.as_str());
+                        if !u.found_by.is_empty() && phrased_uses.insert(first) {
+                            let p = &mut s.phrasing_uses;
+                            match u.found_by.as_slice() {
+                                [0] => p.first_only += 1,
+                                [_] => p.later_only += 1,
+                                _ => p.several += 1,
+                            }
+                        }
                     }
                     Source::Brief if u.prior.is_none() => {
                         followed.insert(u.session.as_str());
@@ -219,6 +248,7 @@ pub fn summarize(events: &[Event], hook_errors: usize) -> Summary {
                 s.queries.search += usize::from(!is_recall);
                 s.queries.no_hits += usize::from(q.total == 0);
                 s.queries.weak += usize::from(q.weak);
+                s.queries.phrased += usize::from(q.phrasings.len() > 1);
                 match &q.session {
                     Some(id) => {
                         searched.insert(id.as_str());
@@ -451,6 +481,7 @@ impl Summary {
             q.in_a_session,
             share(q.with_a_used_result, q.in_a_session)
         );
+        self.phrasing_uses.render(q.phrased, &mut out);
         let _ = writeln!(
             out,
             "          share of the query found: {} under 45%, {} at 45-69%, {} at 70%+",
@@ -484,6 +515,19 @@ impl Summary {
         let _ = writeln!(out, "uses      {uses}");
         let _ = writeln!(out, "hooks     {} errors logged", self.hook_errors);
         out
+    }
+}
+
+impl PhrasingUses {
+    /// One line, only when some `recall` sent several phrasings.
+    fn render(&self, phrased: usize, out: &mut String) {
+        if phrased > 0 {
+            let _ = writeln!(
+                out,
+                "          {phrased} recalls sent several phrasings; of the notes they listed and the session used, {} only the first phrasing found, {} several found, {} only a later one found",
+                self.first_only, self.several, self.later_only
+            );
+        }
     }
 }
 
@@ -630,6 +674,49 @@ mod tests {
         assert!(both.contains("1 searched (50%)"), "{both}");
         // The full export is the log itself.
         assert!(full(&events()).unwrap().contains("confidential words"));
+    }
+
+    /// Logs older than multi-phrasing recall have no `phrasings` or
+    /// `found_by`; they read as single-phrasing queries.
+    #[test]
+    fn phrasing_counts_read_old_and_new_lines() {
+        let old = summarize(&events(), 0);
+        assert_eq!(old.queries.phrased, 0);
+        assert_eq!(old.phrasing_uses, PhrasingUses::default());
+        assert!(!old.render().contains("phrasings"), "{}", old.render());
+
+        let mut all = events();
+        all.extend(
+            [
+                r#"{"event":"query","at":"2026-11-21T10:00:00Z","command":"recall","query":"private words","phrasings":["private words","other wording"],"session":"s3","total":3,"hits":[{"id":"eeee5555","path":"p/e.md","file":"/work/p/e.md","found_by":[0]},{"id":"ffff6666","path":"p/f.md","file":"/work/p/f.md","found_by":[0,1]},{"id":"gggg7777","path":"p/g.md","file":"/work/p/g.md","found_by":[1]}]}"#,
+                r#"{"event":"use","at":"2026-11-21T10:05:00Z","session":"s3","query_at":"2026-11-21T10:00:00Z","id":"eeee5555","how":"get","found_by":[0]}"#,
+                r#"{"event":"use","at":"2026-11-21T10:05:00Z","session":"s3","query_at":"2026-11-21T10:00:00Z","id":"ffff6666","how":"get","found_by":[0,1]}"#,
+                r#"{"event":"use","at":"2026-11-21T10:05:00Z","session":"s3","query_at":"2026-11-21T10:00:00Z","id":"ffff6666","how":"cited","found_by":[0,1]}"#,
+                r#"{"event":"use","at":"2026-11-21T10:05:00Z","session":"s3","query_at":"2026-11-21T10:00:00Z","id":"gggg7777","how":"file","found_by":[1]}"#,
+            ]
+            .iter()
+            .map(|l| serde_json::from_str::<Event>(l).unwrap()),
+        );
+        let s = summarize(&all, 0);
+        assert_eq!(s.queries.phrased, 1);
+        assert_eq!(
+            s.phrasing_uses,
+            PhrasingUses {
+                first_only: 1,
+                several: 1,
+                later_only: 1,
+            },
+            "a note used two ways counts once"
+        );
+        let text = s.render();
+        assert!(
+            text.contains("1 recalls sent several phrasings; of the notes they listed and the session used, 1 only the first phrasing found, 1 several found, 1 only a later one found"),
+            "{text}"
+        );
+        let both = text + &serde_json::to_string(&s).unwrap();
+        for private in ["private words", "other wording", "/work"] {
+            assert!(!both.contains(private), "{private} in:\n{both}");
+        }
     }
 
     #[test]

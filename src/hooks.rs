@@ -260,6 +260,7 @@ fn session_start(
                     id: i.id,
                     path: i.path,
                     file: i.file,
+                    found_by: Vec::new(),
                 })
                 .collect(),
         },
