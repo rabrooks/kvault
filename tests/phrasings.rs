@@ -108,10 +108,14 @@ fn phrasings_fuse_by_reciprocal_rank_with_each_note_once() {
             .map(|&(_, r)| 1.0 / (PHRASING_RRF_K + r as f64))
             .sum();
         assert!((h.hit.score - expected).abs() < 1e-12, "{doc}: {h:?}");
+        let near: Vec<usize> = ranks
+            .iter()
+            .filter(|&&(_, r)| r <= search::FOUND_BY_RANKS)
+            .map(|&(p, _)| p)
+            .collect();
         assert_eq!(
-            h.found_by,
-            ranks.iter().map(|&(p, _)| p).collect::<Vec<_>>(),
-            "found_by lists the phrasings that found it, in order"
+            h.found_by, near,
+            "found_by lists the phrasings that ranked it near the top, in order"
         );
         // The chunk shown is the one from the phrasing that ranked it best.
         let &(best_p, best_r) = ranks.iter().min_by_key(|&&(_, r)| r).unwrap();
@@ -249,10 +253,32 @@ fn the_match_is_weak_when_no_top_hit_holds_much_of_the_question() {
     let r = recall_of(&fx, &[strong, "autoscaler"], 1500, RecallFormat::Md);
     let c = r.coverage.unwrap();
     assert!(c > 0.0 && c < 1.0, "{c}");
-    // A `lex:` expression has no share, so neither has the question.
+    // A note that holds one wording in full and none of its synonyms is
+    // what several phrasings are for: not weak, though the mean of all
+    // three shares would be a third.
+    let r = recall_of(
+        &fx,
+        &[
+            "lambda cold start",
+            "quantum entanglement photon",
+            "sourdough hydration ratio",
+        ],
+        1500,
+        RecallFormat::Md,
+    );
+    assert!(!r.weak, "{:?}", r.coverage);
+    assert!((r.coverage.unwrap() - 0.5).abs() < 1e-9, "{:?}", r.coverage);
+    // A `lex:` expression has no share and is left out; the others decide.
     let r = recall_of(
         &fx,
         &[weak_a, "lex: autoscaler OR lambda"],
+        1500,
+        RecallFormat::Md,
+    );
+    assert!(r.weak, "{:?}", r.coverage);
+    let r = recall_of(
+        &fx,
+        &["lex: autoscaler", "lex: lambda"],
         1500,
         RecallFormat::Md,
     );
@@ -302,8 +328,13 @@ fn phrasings_are_trimmed_deduplicated_and_bounded() {
     );
     assert!(recall::phrasings(&[]).is_err());
     assert!(recall::phrasings(&given(&["  "])).is_err());
+    // Unquoted words split by the shell are one query.
+    assert_eq!(
+        recall::phrasings(&given(&["lambda", "cold", "start"])).unwrap(),
+        vec!["lambda cold start"]
+    );
     let many: Vec<String> = (0..=search::MAX_PHRASINGS)
-        .map(|i| format!("q{i}"))
+        .map(|i| format!("question {i}"))
         .collect();
     let err = recall::phrasings(&many).unwrap_err().to_string();
     assert!(err.contains("at most"), "{err}");
@@ -359,14 +390,20 @@ fn cli_takes_phrasings_as_arguments_and_logs_which_found_each_note() {
         .success()
         .stdout(predicates::str::starts_with("## recall \"cold start\" ("));
     cli(&fx)
-        .args(["recall", "a", "b", "c", "d", "e", "f"])
+        .args(["recall", "a b", "c d", "e f", "g h", "i j", "k l"])
         .assert()
         .failure()
         .stderr(predicates::str::contains("at most 5"));
+    // Unquoted, the shell's words are one query.
+    cli(&fx)
+        .args(["recall", "cold", "start"])
+        .assert()
+        .success()
+        .stdout(predicates::str::starts_with("## recall \"cold start\" ("));
     cli(&fx).args(["recall"]).assert().failure();
 
     let logged = logged_queries(&fx);
-    assert_eq!(logged.len(), 3, "{logged:?}");
+    assert_eq!(logged.len(), 4, "{logged:?}");
     let multi = &logged[0];
     assert_eq!(multi.query, "cold start");
     assert_eq!(multi.phrasings, vec!["cold start", "lambda timeout"]);
@@ -494,6 +531,27 @@ fn bench_scores_paraphrase_sets_together_first_and_alone() {
     .unwrap();
     assert!(report.paraphrase.is_none());
     assert!(!report.render(false).contains("paraphrase"));
+    // A file of sets alone shows no empty single-query rows.
+    std::fs::write(
+        &q,
+        "{\"query\": [\"pod autoscaler\", \"kubernetes scaling\"], \"expected\": [\"other.md\"]}\n",
+    )
+    .unwrap();
+    let table = kvault::bench::run(
+        &fx.store,
+        &kvault::bench::load(&q).unwrap(),
+        &kvault::bench::BenchOptions {
+            limit: 5,
+            baseline: true,
+        },
+    )
+    .unwrap()
+    .render(false);
+    assert!(
+        !table.contains("\nkvault ") && !table.contains("\ngrep "),
+        "{table}"
+    );
+    assert!(table.contains("\ntogether "), "{table}");
     std::fs::write(&q, "{\"query\": [], \"expected\": [\"other.md\"]}\n").unwrap();
     assert!(kvault::bench::load(&q).is_err());
 }

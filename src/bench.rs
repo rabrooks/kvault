@@ -578,13 +578,17 @@ impl Report {
             .paraphrase
             .as_ref()
             .map(|p| [&p.together, &p.first, &p.alone]);
-        let singles = std::iter::once(&self.kvault).chain(self.baseline.as_ref());
+        // A file of paraphrase sets alone has no single queries to show.
+        let singles = std::iter::once(&self.kvault)
+            .chain(self.baseline.as_ref())
+            .filter(|s| !s.cases.is_empty() || sets.is_none());
+        let shown = singles.clone().count();
         for (i, sys) in singles
             .clone()
             .chain(sets.into_iter().flatten())
             .enumerate()
         {
-            if i == 1 + usize::from(self.baseline.is_some()) {
+            if i == shown {
                 let _ = writeln!(out, "paraphrase sets:");
             }
             let m = &sys.metrics;
@@ -620,7 +624,7 @@ impl Report {
                         if sys.name != "grep" && !c.quiet {
                             let _ = writeln!(
                                 out,
-                                "{:<9} {:<7} {:?}  has {share} of the query  top: {}",
+                                "{:<9} {:<8} {:?}  has {share} of the query  top: {}",
                                 "NOT-QUIET",
                                 sys.name,
                                 c.query,
@@ -632,7 +636,7 @@ impl Report {
                     if c.quiet {
                         let _ = writeln!(
                             out,
-                            "{:<9} {:<7} {:?}  has {share} of the query",
+                            "{:<9} {:<8} {:?}  has {share} of the query",
                             "WEAK", sys.name, c.query
                         );
                     }
@@ -644,7 +648,7 @@ impl Report {
                     let what = if doc_ok { "SEC-MISS" } else { "MISS" };
                     let _ = writeln!(
                         out,
-                        "{what:<9} {:<7} {:?}  rank {}  top: {}",
+                        "{what:<9} {:<8} {:?}  rank {}  top: {}",
                         sys.name,
                         c.query,
                         c.doc_rank.map_or("-".to_owned(), |r| r.to_string()),

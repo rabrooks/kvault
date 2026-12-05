@@ -21,7 +21,8 @@
 //! uses only one of the words for a thing. Each phrasing is searched on its
 //! own and the rankings are fused (see [`search::run_phrasings`]), then
 //! packed once under the one budget, each note shown once. The match is
-//! weak when no top hit holds much of the question across its phrasings.
+//! weak when no top hit holds much of the question across its best two
+//! phrasings.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -51,12 +52,20 @@ pub const COVERAGE_RANKS: usize = 3;
 /// a real corpus: queries with no relevant note peaked under it, and nearly
 /// every correct answer, paraphrased ones included, sat above it.
 pub const WEAK_COVERAGE: f64 = 0.45;
+/// With several phrasings, how many of a hit's best shares are averaged
+/// into its share of the question; see [`best_coverage`]. On paraphrase
+/// sets over a real corpus, 1 (the best share) kept quiet on 1 of 4
+/// questions with no note and the mean of all shares on 3 of 4, but the
+/// mean flags a note that holds one wording and not its synonyms; 2 kept
+/// quiet on 2 of 4, as one phrasing alone did, and flagged no answer weak.
+pub const SHARES_AVERAGED: usize = 2;
 /// References shown for a weak match.
 pub const WEAK_SHOWN: usize = 5;
 
 /// The phrasings to search, as given: each trimmed, blank ones dropped, and
 /// a repeat of an earlier one (ignoring case and spacing) dropped, since it
-/// would only count that wording twice.
+/// would only count that wording twice. Arguments that are all single words
+/// are one unquoted query and are joined back into it.
 ///
 /// # Errors
 /// Returns an error for no phrasings or more than
@@ -77,6 +86,11 @@ pub fn phrasings(given: &[String]) -> Result<Vec<String>> {
     }
     if out.is_empty() {
         return Err(Error::Other(anyhow::anyhow!("empty query")));
+    }
+    // `recall lambda cold start`, unquoted, is one query split by the shell:
+    // single words are no phrasings of a question.
+    if out.len() > 1 && out.iter().all(|p| !p.contains(char::is_whitespace)) {
+        return Ok(vec![out.join(" ")]);
     }
     if out.len() > search::MAX_PHRASINGS {
         return Err(Error::Other(anyhow::anyhow!(
@@ -131,7 +145,7 @@ pub struct Recall {
     pub entries: Vec<Entry>,
     /// The largest share of the query any top hit contains, when that is
     /// meaningful; see [`search::coverage`]. With several phrasings, a
-    /// hit's share is its mean share across them.
+    /// hit's share is the mean of its best two shares among them.
     pub coverage: Option<f64>,
     /// The match was weak, so only references are shown.
     pub weak: bool,
@@ -357,12 +371,15 @@ pub fn run_phrasings(store: &Store, queries: &[Query], opts: &RecallOptions) -> 
 }
 
 /// How much of the question the best of the top hits contains; see
-/// [`search::coverage`]. With several phrasings, a hit's share is its mean
-/// share across them: how much of the question as a whole, in all its
-/// wordings, it holds. The best share of any single phrasing would let a
-/// broad phrasing, which loosely matches many notes, vouch for a corpus
-/// that has no note on the question. `None` when the share says nothing:
-/// a single phrasing of one word, or any `lex:` expression.
+/// [`search::coverage`]. With several phrasings, a hit's share is the mean
+/// of its [`SHARES_AVERAGED`] best shares among them. One share alone would
+/// let a broad phrasing, which loosely matches many notes, vouch for a
+/// corpus with no note on the question; the mean of all of them would call
+/// a note weak for holding one wording in full and not the synonyms beside
+/// it, which is the case several phrasings exist for. A phrasing with no
+/// share to measure (a `lex:` expression, or only filters and exclusions)
+/// is left out; `None` when no phrasing has one, or for a single phrasing
+/// of one word.
 fn best_coverage(
     store: &Store,
     searches: &[SearchResult],
@@ -377,18 +394,26 @@ fn best_coverage(
         return Ok(search::coverage(store, &only.searched, &ids)?
             .map(|shares| shares.into_iter().fold(0.0, f64::max)));
     }
-    let mut sums = vec![0.0; ids.len()];
+    // Each hit's shares, one per phrasing that has a share to measure.
+    let mut per_hit: Vec<Vec<f64>> = vec![Vec::new(); ids.len()];
     for s in searches {
-        let Some(shares) = search::coverage_of_any(store, &s.searched, &ids)? else {
-            return Ok(None);
-        };
-        for (sum, share) in sums.iter_mut().zip(shares) {
-            *sum += share;
+        if let Some(shares) = search::coverage_of_any(store, &s.searched, &ids)? {
+            for (hit, share) in per_hit.iter_mut().zip(shares) {
+                hit.push(share);
+            }
         }
     }
-    #[allow(clippy::cast_precision_loss)]
-    let n = searches.len() as f64;
-    Ok(sums.into_iter().map(|s| s / n).reduce(f64::max))
+    Ok(per_hit
+        .into_iter()
+        .filter(|shares| !shares.is_empty())
+        .map(|mut shares| {
+            shares.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+            shares.truncate(SHARES_AVERAGED);
+            #[allow(clippy::cast_precision_loss)]
+            let n = shares.len() as f64;
+            shares.iter().sum::<f64>() / n
+        })
+        .reduce(f64::max))
 }
 
 /// `title › heading path`, except that a heading path already starting with

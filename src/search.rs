@@ -1038,6 +1038,10 @@ pub fn run(store: &Store, query: &Query, opts: &SearchOptions) -> Result<SearchR
 /// hit@1 from 0.50 to 0.58 and hit@5 from 0.83 to 1.00, and 3 or 10 did
 /// about as well.
 pub const PHRASING_RRF_K: f64 = 5.0;
+/// A phrasing counts as having found a note when it ranked the note this
+/// high, the most `recall` can show. Deeper in the list nearly every note
+/// turns up for every phrasing through some shared common word.
+pub const FOUND_BY_RANKS: usize = 20;
 /// Most phrasings one search takes. Each runs as a full search, so the cost
 /// grows with the count, and two or three cover the wordings worth trying.
 pub const MAX_PHRASINGS: usize = 5;
@@ -1048,8 +1052,9 @@ pub struct PhrasedHit {
     /// The hit as the phrasing that ranked it best returned it. With more
     /// than one phrasing its `score` is the fused score.
     pub hit: Hit,
-    /// The phrasings whose own search returned it, as indices in the order
-    /// given, ascending.
+    /// The phrasings that ranked it in their top [`FOUND_BY_RANKS`], as
+    /// indices in the order given, ascending; when none did, the one that
+    /// ranked it best.
     pub found_by: Vec<usize>,
 }
 
@@ -1080,8 +1085,9 @@ impl PhrasedResult {
 /// A note while phrasings are being fused.
 struct Merged {
     score: f64,
-    /// Its best rank in any one phrasing.
+    /// Its best rank in any one phrasing, and that phrasing.
     best_rank: usize,
+    best_phrasing: usize,
     /// The hit from the phrasing that ranked it best.
     hit: Hit,
     found_by: Vec<usize>,
@@ -1139,9 +1145,12 @@ pub fn run_phrasings(
             if let Some(&at) = index.get(&key) {
                 let m = &mut merged[at];
                 m.score += contribution;
-                m.found_by.push(phrasing);
+                if rank <= FOUND_BY_RANKS {
+                    m.found_by.push(phrasing);
+                }
                 if rank < m.best_rank {
                     m.best_rank = rank;
+                    m.best_phrasing = phrasing;
                     m.hit = hit;
                 }
             } else {
@@ -1149,8 +1158,13 @@ pub fn run_phrasings(
                 merged.push(Merged {
                     score: contribution,
                     best_rank: rank,
+                    best_phrasing: phrasing,
                     hit,
-                    found_by: vec![phrasing],
+                    found_by: if rank <= FOUND_BY_RANKS {
+                        vec![phrasing]
+                    } else {
+                        Vec::new()
+                    },
                 });
             }
         }
@@ -1171,7 +1185,11 @@ pub fn run_phrasings(
             hit.score = m.score;
             PhrasedHit {
                 hit,
-                found_by: m.found_by,
+                found_by: if m.found_by.is_empty() {
+                    vec![m.best_phrasing]
+                } else {
+                    m.found_by
+                },
             }
         })
         .collect();

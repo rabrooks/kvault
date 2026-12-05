@@ -260,14 +260,17 @@ each list decides rather than the long tail every phrasing shares). Notes are ke
 document, so each appears once, shown as the chunk of the phrasing that ranked it best, and
 a note several phrasings rank well rises above one only a single phrasing found. The result
 is packed once under the one budget. Phrasings are trimmed, and a repeat of an earlier one
-(ignoring case and spacing) is dropped.
+(ignoring case and spacing) is dropped. Arguments that are all single words
+(`kvault recall lambda cold start`, unquoted) are one query, not phrasings.
 
-The weak-match check takes each top hit's share of every phrasing and averages them, so the
-match is weak when no top hit holds much of the question across its wordings. The best share
-of any single phrasing would let a broad wording, which loosely matches many notes, vouch for
-a corpus with no note on the question. Typo corrections from every phrasing are named once,
+The weak-match check scores each top hit by the mean of its two best shares among the
+phrasings, so the match is weak when no top hit holds much of the question in two of its
+wordings. The best share alone would let one broad wording, which loosely matches many notes,
+vouch for a corpus with no note on the question; the mean of all of them would call a note
+weak for holding one wording in full and not its synonyms. A `lex:` phrasing has no share and
+is left out. Typo corrections from every phrasing are named once,
 in one line. In JSON, `phrasings` lists them and each entry's `found_by` gives the indices of
-the phrasings that found it; with one phrasing neither field appears and the output is
+the phrasings that ranked it in their top 20 (or the one that ranked it best); with one phrasing neither field appears and the output is
 unchanged. `kvault search` takes one query: it is for people, who can rerun it.
 
 Shown text is verbatim except for trimming: frontmatter is dropped, trailing whitespace and
