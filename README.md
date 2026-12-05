@@ -217,9 +217,17 @@ and counted under `quiet` when `recall` finds nothing or calls the match weak; `
 share of answerable queries wrongly treated that way. On a 38-query bench over the real
 corpus: kvault hit@1 0.95, hit@5 1.00, MRR 0.97; grep hit@1 0.37, hit@5 0.87, MRR 0.57.
 
+A line whose `query` is a list is a paraphrase set, several wordings of one question
+(`{"query": ["the user's words", "the technical term", "a broader term"], ...}`). Sets are
+scored apart from the single queries, in three rows: `together` searches each set as
+`recall` searches several phrasings; `first` searches each set's first wording alone, which
+is what an agent sending only the user's words gets; `alone` searches every wording alone.
+On 12 sets over the real corpus: together hit@1 0.58, hit@5 1.00, MRR 0.76; first hit@1
+0.33, hit@5 0.58, MRR 0.46.
+
 ## Recall and brief
 
-`kvault recall "<query>" --budget 1500 [--project P] [--format md|json]` is `search` packed
+`kvault recall "<query>"... --budget 1500 [--project P] [--format md|json]` is `search` packed
 into a token budget. It is what agents call. Each hit is shown at one of three tiers: a
 one-line reference, the reference plus a two-line preview, or the whole chunk. The packer
 starts with the top three hits in full and the next seven previewed, then sheds from the
@@ -235,6 +243,35 @@ phrases, weighted so rare ones count more), the note asked for probably does not
 chunks about something else: a few hundred tokens instead of the whole budget. Nothing is
 hidden, so an answer worded differently from the query is still listed and one `kvault get`
 away. Single-word queries and `lex:` expressions are never treated as weak.
+
+### Several phrasings
+
+Search matches words, not meaning, so a note that says "S3" is not found by "block storage".
+An agent can reword a question better than any fixed synonym list, so `recall` takes up to
+five phrasings of one question as separate arguments:
+
+```
+kvault recall "data in S3 about the billing export" "billing export bucket" "AWS storage invoices"
+```
+
+Each phrasing is searched on its own, and the rankings are merged by reciprocal rank fusion
+(`1 / (5 + rank)` per phrasing; a smaller constant than inside one search, so the top of
+each list decides rather than the long tail every phrasing shares). Notes are keyed by
+document, so each appears once, shown as the chunk of the phrasing that ranked it best, and
+a note several phrasings rank well rises above one only a single phrasing found. The result
+is packed once under the one budget. Phrasings are trimmed, and a repeat of an earlier one
+(ignoring case and spacing) is dropped. Arguments that are all single words
+(`kvault recall lambda cold start`, unquoted) are one query, not phrasings.
+
+The weak-match check scores each top hit by the mean of its two best shares among the
+phrasings, so the match is weak when no top hit holds much of the question in two of its
+wordings. The best share alone would let one broad wording, which loosely matches many notes,
+vouch for a corpus with no note on the question; the mean of all of them would call a note
+weak for holding one wording in full and not its synonyms. A `lex:` phrasing has no share and
+is left out. Typo corrections from every phrasing are named once,
+in one line. In JSON, `phrasings` lists them and each entry's `found_by` gives the indices of
+the phrasings that ranked it in their top 20 (or the one that ranked it best); with one phrasing neither field appears and the output is
+unchanged. `kvault search` takes one query: it is for people, who can rerun it.
 
 Shown text is verbatim except for trimming: frontmatter is dropped, trailing whitespace and
 runs of blank lines are collapsed. Nothing inside a line is rewritten, so `path:line`
@@ -384,11 +421,11 @@ arguments kvault reads (paths, commands, patch text) are sent. Files named in a 
 
 | Line | Written by | Holds |
 |---|---|---|
-| `query` | `search`, `recall` | the query, working directory, session, results shown, time taken; for `recall` also tokens printed, the share of the query found and whether the reply was a weak match |
+| `query` | `search`, `recall` | the query, working directory, session, results shown, time taken; for `recall` also tokens printed, the share of the query found and whether the reply was a weak match. A `recall` of several phrasings keeps the first in `query`, all of them in `phrasings`, and on each result `found_by`, the indices of the phrasings that found it |
 | `brief` | `SessionStart` hook | session, project, tokens, the notes listed (each marked `known` when a file the agent loads at start names it), index size |
 | `session` | first Stop or `PreCompact` of a session | that the session completed a turn |
 | `prompt` | `UserPromptSubmit` hook | a search of the user's prompt, in shadow (nothing is added to the agent's context): the prompt's length but not its text, the words searched, the top hits with their project and share of the words found, and which would have been added. A hit passes when it ranks in the top 3, has 70% of the words, and neither the brief nor a loaded file already names it. Slash commands, prompts of fewer than three content words, and prompts with fewer than two indexed words are skipped |
-| `use` | Stop, `PreCompact` | a note a query, the brief or a prompt search listed that the session then used: fetched with `kvault get`, read by a file tool, named in a shell command that does more than write to it, or named in the assistant's text. Writing a note is not using it. For a brief note, `prior` says when the session could have found it anyway: `pointed` (a loaded `CLAUDE.md`, `AGENTS.md` or `MEMORY.md` names it or its directory) or `seen` (a prompt or a non-kvault tool's output named it before its first use) |
+| `use` | Stop, `PreCompact` | a note a query, the brief or a prompt search listed that the session then used: fetched with `kvault get`, read by a file tool, named in a shell command that does more than write to it, or named in the assistant's text. Writing a note is not using it. For a brief note, `prior` says when the session could have found it anyway: `pointed` (a loaded `CLAUDE.md`, `AGENTS.md` or `MEMORY.md` names it or its directory) or `seen` (a prompt or a non-kvault tool's output named it before its first use). A note from a `recall` of several phrasings carries the query's `found_by` |
 
 It is the record of whether retrieval is helping. Nothing leaves the machine;
 `[query_log] enabled = false` turns it off.
@@ -397,7 +434,10 @@ It is the record of whether retrieval is helping. Nothing leaves the machine;
 searched, queries with a result used, sessions that used a note only the brief named (and,
 apart, those whose brief notes something else had named too), weak
 matches, tokens and latency, prompt searches (how many would have added a note, how many
-from another project, and how many of those notes the session used anyway), hook errors. The summary holds counts and rates only (no
+from another project, and how many of those notes the session used anyway), recalls that
+sent several phrasings and whether the notes then used were found by the first phrasing
+alone, by several, or only by a later one (the extra phrasings earn their cost by the last
+count), hook errors. The summary holds counts and rates only (no
 query text, paths or project names), so it can be sent to someone else as it is, and
 `--json` makes several people's reports easy to pool. `kvault report --full` prints the
 log lines themselves, which do contain query text and file paths: read it before sharing.
@@ -484,7 +524,8 @@ kvault init [--notes PATH]...                write config, index
 kvault root add <path> [--kind K]            add a directory to the config, index
 kvault index [--full] [--root P] [--prune]   incremental reindex
 kvault search <q> [--project P] [--tag T] [--path G] [--since 30d] [--explain]
-kvault recall <q> --budget N [--project P]   search packed to a token budget (agents call this)
+kvault recall <q>... --budget N [--project P] search packed to a token budget (agents call this);
+                                             2-3 phrasings of one question as separate args
 kvault get <id|path>[:from[:count]]          print a chunk or line window
 kvault brief [--cwd P] [--budget N]          what the SessionStart hook injects
 kvault add --title T [--kind K] [--tags a,b] write a note and index it

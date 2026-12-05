@@ -12,11 +12,22 @@ is the passive view; these commands are the active one.
 ## Search before claiming ignorance
 
 ```
-kvault recall "<query>" --budget 1500 [--project <p>]
+kvault recall "<user's words>" "<technical term>" "<broader term>" --budget 1500 [--project <p>]
 ```
 
-You write the query; kvault does no expansion. Use the vocabulary the note would
-use, not the question's:
+Search matches words, not meaning: a note that says "S3" is not found by "block
+storage". kvault does no expansion, so you do it. Always send 2 to 3 phrasings of the
+question as separate arguments: the user's own words, the technical term or name the
+note would use, and a broader term. For "I think we have data in S3 about the
+billing export":
+
+```
+kvault recall "data in S3 about the billing export" "billing export bucket" "AWS storage invoices"
+```
+
+They are searched together under one budget: each note is listed once, and a note
+that several phrasings find ranks higher. Keep each phrasing short and on the one
+question; a single phrasing still works. Within a phrasing:
 
 - bare words match any, prefix-matched: `lambda cold start`
 - quotes make a phrase, `-word` excludes: `"cold start" -timeout`
@@ -25,9 +36,9 @@ use, not the question's:
 - `--budget` is tokens of output; 600 for a quick check, 1500 by default, 3000 when
   the answer is probably long
 
-A reply that starts with "Weak match" means no note contains much of your query and
-only references are listed. Usually there is no note on it: say so, or try once more
-with the note's likely vocabulary. If a listed title looks right, `kvault get` it.
+A reply that starts with "Weak match" means no note contains much of your phrasings
+and only references are listed. Usually there is no note on it: say so, or try once
+more with the note's likely vocabulary. If a listed title looks right, `kvault get` it.
 
 Each hit shows an id, a path with line numbers, and either the chunk or a preview.
 `kvault search <q> --explain` shows why a hit ranked where it did when results look

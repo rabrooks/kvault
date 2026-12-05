@@ -732,7 +732,24 @@ pub struct SearchResult {
 /// # Errors
 /// Returns an error if the index cannot be queried.
 pub fn coverage(store: &Store, query: &Query, chunk_ids: &[i64]) -> Result<Option<Vec<f64>>> {
-    if query.lexical.is_some() || query.positive.len() < 2 || chunk_ids.is_empty() {
+    if query.positive.len() < 2 {
+        return Ok(None);
+    }
+    coverage_of_any(store, query, chunk_ids)
+}
+
+/// [`coverage`] for chunks another query may have found, where even one
+/// word is a fair share to measure: the chunk may not contain it. `None`
+/// only for a raw `lex:` expression, no positive units, or no chunks.
+///
+/// # Errors
+/// Returns an error if the index cannot be queried.
+pub fn coverage_of_any(
+    store: &Store,
+    query: &Query,
+    chunk_ids: &[i64],
+) -> Result<Option<Vec<f64>>> {
+    if query.lexical.is_some() || query.positive.is_empty() || chunk_ids.is_empty() {
         return Ok(None);
     }
     let conn = store.conn();
@@ -1009,6 +1026,174 @@ pub fn run(store: &Store, query: &Query, opts: &SearchOptions) -> Result<SearchR
             .collect(),
         candidates,
     })
+}
+
+/// Reciprocal rank fusion constant across phrasings, much smaller than
+/// [`RRF_K`]. Each phrasing's list runs a couple of hundred notes deep, its
+/// tail made of notes that share one common word with it, so almost every
+/// note is found by every phrasing. Under `k = 60` rank 1 is worth barely
+/// more than rank 30, and a broad note sitting in the middle of every list
+/// beat the specific note two phrasings ranked first. At `k = 5` the top of
+/// each list decides; on paraphrase sets over a real corpus it raised
+/// hit@1 from 0.50 to 0.58 and hit@5 from 0.83 to 1.00, and 3 or 10 did
+/// about as well.
+pub const PHRASING_RRF_K: f64 = 5.0;
+/// A phrasing counts as having found a note when it ranked the note this
+/// high, the most `recall` can show. Deeper in the list nearly every note
+/// turns up for every phrasing through some shared common word.
+pub const FOUND_BY_RANKS: usize = 20;
+/// Most phrasings one search takes. Each runs as a full search, so the cost
+/// grows with the count, and two or three cover the wordings worth trying.
+pub const MAX_PHRASINGS: usize = 5;
+
+/// A hit of a search over several phrasings of one question.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhrasedHit {
+    /// The hit as the phrasing that ranked it best returned it. With more
+    /// than one phrasing its `score` is the fused score.
+    pub hit: Hit,
+    /// The phrasings that ranked it in their top [`FOUND_BY_RANKS`], as
+    /// indices in the order given, ascending; when none did, the one that
+    /// ranked it best.
+    pub found_by: Vec<usize>,
+}
+
+/// Everything a search over several phrasings produced.
+#[derive(Debug, Clone)]
+pub struct PhrasedResult {
+    /// Each phrasing's own search, in the order given. Their hits have been
+    /// moved into `hits`.
+    pub searches: Vec<SearchResult>,
+    /// The fused ranking, at most `limit` long.
+    pub hits: Vec<PhrasedHit>,
+}
+
+impl PhrasedResult {
+    /// Every phrasing's corrections, each distinct one once, in order.
+    #[must_use]
+    pub fn corrections(&self) -> Vec<Correction> {
+        let mut out: Vec<Correction> = Vec::new();
+        for c in self.searches.iter().flat_map(|s| &s.corrections) {
+            if !out.contains(c) {
+                out.push(c.clone());
+            }
+        }
+        out
+    }
+}
+
+/// A note while phrasings are being fused.
+struct Merged {
+    score: f64,
+    /// Its best rank in any one phrasing, and that phrasing.
+    best_rank: usize,
+    best_phrasing: usize,
+    /// The hit from the phrasing that ranked it best.
+    hit: Hit,
+    found_by: Vec<usize>,
+}
+
+/// Search several phrasings of one question and fuse their rankings.
+///
+/// Each phrasing runs as its own search under the same options. A result
+/// scores `1 / (PHRASING_RRF_K + rank)` for each phrasing that returned it,
+/// the reciprocal rank fusion that merges the streams inside one search
+/// with a constant suited to phrasings, so a note several phrasings rank
+/// well rises above one only a single phrasing ranks well. Results are keyed by document (by chunk with
+/// `per_chunk`), so a note found by several phrasings appears once, as the
+/// chunk of the phrasing that ranked it best.
+///
+/// One phrasing returns exactly what [`run`] returns.
+///
+/// # Errors
+/// Returns the first phrasing's error: an empty query, bad syntax, or a
+/// database failure.
+pub fn run_phrasings(
+    store: &Store,
+    queries: &[Query],
+    opts: &SearchOptions,
+) -> Result<PhrasedResult> {
+    if queries.is_empty() {
+        return Err(Error::Other(anyhow::anyhow!("empty query")));
+    }
+    let mut searches = queries
+        .iter()
+        .map(|q| run(store, q, opts))
+        .collect::<Result<Vec<_>>>()?;
+    if let [only] = searches.as_mut_slice() {
+        let hits = std::mem::take(&mut only.hits)
+            .into_iter()
+            .map(|hit| PhrasedHit {
+                hit,
+                found_by: vec![0],
+            })
+            .collect();
+        return Ok(PhrasedResult { searches, hits });
+    }
+    let mut merged: Vec<Merged> = Vec::new();
+    let mut index: HashMap<i64, usize> = HashMap::new();
+    for (phrasing, search) in searches.iter_mut().enumerate() {
+        for (i, hit) in std::mem::take(&mut search.hits).into_iter().enumerate() {
+            let rank = i + 1;
+            #[allow(clippy::cast_precision_loss)]
+            let contribution = 1.0 / (PHRASING_RRF_K + rank as f64);
+            let key = if opts.per_chunk {
+                hit.chunk.chunk_id
+            } else {
+                hit.doc().doc_id
+            };
+            if let Some(&at) = index.get(&key) {
+                let m = &mut merged[at];
+                m.score += contribution;
+                if rank <= FOUND_BY_RANKS {
+                    m.found_by.push(phrasing);
+                }
+                if rank < m.best_rank {
+                    m.best_rank = rank;
+                    m.best_phrasing = phrasing;
+                    m.hit = hit;
+                }
+            } else {
+                index.insert(key, merged.len());
+                merged.push(Merged {
+                    score: contribution,
+                    best_rank: rank,
+                    best_phrasing: phrasing,
+                    hit,
+                    found_by: if rank <= FOUND_BY_RANKS {
+                        vec![phrasing]
+                    } else {
+                        Vec::new()
+                    },
+                });
+            }
+        }
+    }
+    // Equal scores go to the better single rank, then to the earlier
+    // phrasing, which is the order `merged` was built in; the sort is stable.
+    merged.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.best_rank.cmp(&b.best_rank))
+    });
+    merged.truncate(opts.limit.max(1));
+    let hits = merged
+        .into_iter()
+        .map(|m| {
+            let mut hit = m.hit;
+            hit.score = m.score;
+            PhrasedHit {
+                hit,
+                found_by: if m.found_by.is_empty() {
+                    vec![m.best_phrasing]
+                } else {
+                    m.found_by
+                },
+            }
+        })
+        .collect();
+    Ok(PhrasedResult { searches, hits })
 }
 
 fn timed(
