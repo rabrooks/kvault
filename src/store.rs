@@ -12,7 +12,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use crate::error::{Error, Result};
 
 /// Current schema version. Bump with every DDL change.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// Minimum `SQLite` version: `FTS5` `contentless_delete` arrived in 3.43.0.
 pub const MIN_SQLITE_VERSION: i32 = 3_043_000;
@@ -144,6 +144,22 @@ CREATE INDEX observations_doc ON observations(doc_id);
 CREATE INDEX observations_chunk ON observations(chunk_id);
 ";
 
+/// v7: stemming and typo tolerance (see [`crate::fuzzy`]). `chunks_stem`
+/// holds each chunk's words as stems; the two `fts5vocab` tables list the
+/// words and stems indexed, for spotting a query word that matches nothing
+/// and finding its nearest neighbours. The new table starts empty, so every
+/// root is marked for re-parse.
+const MIGRATE_V7: &str = r#"
+CREATE VIRTUAL TABLE chunks_stem USING fts5(
+    title, heading_path, body,
+    content='', contentless_delete=1,
+    tokenize="unicode61 remove_diacritics 2"
+);
+CREATE VIRTUAL TABLE chunks_vocab USING fts5vocab(chunks_fts, row);
+CREATE VIRTUAL TABLE chunks_stem_vocab USING fts5vocab(chunks_stem, row);
+UPDATE roots SET parser_version = NULL;
+"#;
+
 /// `meta` key holding the configured project aliases as a JSON object,
 /// alias → canonical name. Written by `index` so readers that never load
 /// the config (search, list, brief) resolve names the same way.
@@ -261,6 +277,10 @@ impl Store {
         if current == 5 {
             self.migrate_v6()?;
             current = 6;
+        }
+        if current == 6 {
+            self.conn.execute_batch(MIGRATE_V7)?;
+            current = 7;
         }
         debug_assert_eq!(current, SCHEMA_VERSION);
         self.conn.execute(
@@ -415,7 +435,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, SCHEMA_VERSION);
-        assert_eq!(s.meta("schema_version").unwrap().as_deref(), Some("6"));
+        assert_eq!(s.meta("schema_version").unwrap().as_deref(), Some("7"));
         let indexes: i64 = s
             .conn()
             .query_row(
@@ -439,6 +459,9 @@ mod tests {
             "docs",
             "chunks",
             "chunks_fts",
+            "chunks_stem",
+            "chunks_vocab",
+            "chunks_stem_vocab",
             "links",
             "tags",
             "observations",

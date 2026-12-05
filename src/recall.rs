@@ -23,6 +23,7 @@ use serde::Serialize;
 
 use crate::cli::RecallFormat;
 use crate::error::Result;
+use crate::fuzzy::{self, Correction};
 use crate::get::{self, ChunkRef, Text};
 use crate::pack::{self, ByteHeuristic, Limits, Packed, Tier};
 use crate::search::{self, Hit, Query, SearchOptions};
@@ -231,13 +232,15 @@ pub fn run(store: &Store, query: &Query, opts: &RecallOptions) -> Result<Recall>
         .take(COVERAGE_RANKS)
         .map(|p| p.hit.chunk.chunk_id)
         .collect();
-    let coverage = search::coverage(store, query, &top)?.map(|c| c.into_iter().fold(0.0, f64::max));
+    let coverage =
+        search::coverage(store, &result.searched, &top)?.map(|c| c.into_iter().fold(0.0, f64::max));
     let weak = coverage.is_some_and(|c| c < WEAK_COVERAGE);
     let frame = Frame {
         raw: &query.raw,
         total,
         budget: opts.budget,
         weak: weak.then_some(coverage.unwrap_or(0.0)),
+        corrections: &result.corrections,
     };
     let render = |tiers: &[Option<Tier>]| match opts.format {
         RecallFormat::Md => render_md(&frame, &prepared, tiers),
@@ -313,14 +316,19 @@ struct Frame<'a> {
     budget: usize,
     /// The best share of the query found, when the match is weak.
     weak: Option<f64>,
+    corrections: &'a [Correction],
 }
 
 fn render_md(frame: &Frame<'_>, prepared: &[Prepared], tiers: &[Option<Tier>]) -> String {
     let (raw, total) = (frame.raw, frame.total);
     let shown = tiers.iter().flatten().count();
     let mut out = String::new();
+    let corrected = fuzzy::describe(frame.corrections);
     if total == 0 {
         let _ = writeln!(out, "No results for \"{raw}\".");
+        if let Some(line) = corrected {
+            let _ = writeln!(out, "{line}");
+        }
         return out;
     }
     let total_label = if total >= COUNT_LIMIT {
@@ -329,6 +337,9 @@ fn render_md(frame: &Frame<'_>, prepared: &[Prepared], tiers: &[Option<Tier>]) -
         total.to_string()
     };
     let _ = writeln!(out, "## recall \"{raw}\" ({shown} of {total_label} hits)\n");
+    if let Some(line) = corrected {
+        let _ = writeln!(out, "{line}\n");
+    }
     if let Some(share) = frame.weak {
         let _ = writeln!(
             out,
@@ -357,6 +368,8 @@ struct JsonOut<'a> {
     /// Present on a weak match: the best share of the query found.
     #[serde(skip_serializing_if = "Option::is_none")]
     weak_match: Option<f64>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    corrections: &'a [Correction],
     entries: Vec<Entry>,
     omitted: usize,
 }
@@ -373,6 +386,7 @@ fn render_json(frame: &Frame<'_>, prepared: &[Prepared], tiers: &[Option<Tier>])
         budget: frame.budget,
         total,
         weak_match: frame.weak.map(|w| (w * 100.0).round() / 100.0),
+        corrections: frame.corrections,
         omitted: total - entries.len(),
         entries,
     };

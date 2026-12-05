@@ -18,8 +18,9 @@ use std::path::{Path, PathBuf};
 use crate::capture;
 use crate::context::Loaded;
 use crate::error::Result;
+use crate::fuzzy::{self, Corrector};
 use crate::querylog::{LoggedHit, PromptHit};
-use crate::search::{self, Query, SearchOptions};
+use crate::search::{self, Query, SearchOptions, Unit};
 use crate::store::Store;
 
 /// Fewest words, after stopwords, for a prompt to be searched. "yes do
@@ -30,6 +31,8 @@ pub const MIN_WORDS: usize = 3;
 pub const MAX_LOOKUPS: usize = 120;
 /// Words searched for.
 pub const MAX_TERMS: usize = 6;
+/// Prompt words that match nothing tried as typos, at most.
+pub const MAX_CORRECTIONS: usize = 3;
 /// Fewest indexed words for a search; with one, any note that mentions it
 /// would look like a full match.
 pub const MIN_TERMS: usize = 2;
@@ -214,11 +217,17 @@ pub fn run(store: &Store, prompt: &str, session: &Session<'_>) -> Result<Outcome
     if words.len() < MIN_WORDS {
         return Ok(skipped(Skip::Short, Vec::new()));
     }
-    let terms = terms(store, &words)?;
-    if terms.len() < MIN_TERMS {
+    let mut corrector = Corrector::new(store);
+    let Terms {
+        words: terms,
+        exact,
+    } = terms(store, &words, &mut corrector)?;
+    if exact < MIN_TERMS {
         return Ok(skipped(Skip::FewTerms, terms));
     }
-    let query = Query::parse(&terms.join(" "));
+    // Corrected here, with the vocabulary `terms` already read, so the
+    // search finds nothing left to correct and does not read it again.
+    let (query, _) = corrector.correct(&Query::parse(&terms.join(" ")))?;
     let result = search::run(
         store,
         &query,
@@ -235,7 +244,7 @@ pub fn run(store: &Store, prompt: &str, session: &Session<'_>) -> Result<Outcome
         .take(SHOWN)
         .collect();
     let ids: Vec<i64> = hits.iter().map(|h| h.chunk.chunk_id).collect();
-    let coverage = search::coverage(store, &query, &ids)?.unwrap_or_default();
+    let coverage = search::coverage(store, &result.searched, &ids)?.unwrap_or_default();
     let hits = hits
         .into_iter()
         .enumerate()
@@ -244,7 +253,7 @@ pub fn run(store: &Store, prompt: &str, session: &Session<'_>) -> Result<Outcome
             let share = coverage.get(rank).copied();
             let in_brief = session.briefed.contains(&file);
             let known = session.loaded.points_to(&file);
-            let add = terms.len() >= ADD_MIN_TERMS
+            let add = exact >= ADD_MIN_TERMS
                 && rank < ADD_RANKS
                 && share.is_some_and(|c| c >= ADD_COVERAGE)
                 && !in_brief
@@ -311,26 +320,77 @@ pub fn words(prompt: &str) -> Vec<String> {
 /// The [`MAX_TERMS`] rarest of `words` that the index holds and that are
 /// not too common, rarest first; ties keep the prompt's order.
 ///
+/// A word the index lacks may be a typo (the search corrects it), but
+/// prompts are full of ordinary words the notes never use, and most of
+/// those are an edit or two from some indexed word. So a typo only refines
+/// a prompt that already has [`MIN_TERMS`] indexed words: the first
+/// [`MAX_CORRECTIONS`] unknown words are tried, those with a near match fill
+/// any places left after the indexed words, and they never count toward
+/// [`MIN_TERMS`] or [`ADD_MIN_TERMS`]. `corrector` is the caller's so the
+/// vocabulary it reads can be reused.
+///
 /// # Errors
 /// Returns an error if the index cannot be queried.
-pub fn terms(store: &Store, words: &[String]) -> Result<Vec<String>> {
+pub fn terms(store: &Store, words: &[String], corrector: &mut Corrector<'_>) -> Result<Terms> {
     let mut found: Vec<(i64, usize, &String)> = Vec::new();
+    let mut unknown: Vec<&String> = Vec::new();
+    let mut total = 0;
     for (i, w) in words.iter().take(MAX_LOOKUPS).enumerate() {
-        let Some((containing, total)) = search::chunks_containing(store, w)? else {
+        let Some((containing, chunks)) = search::chunks_containing(store, w)? else {
             continue;
         };
-        #[allow(clippy::cast_precision_loss)]
-        let common = containing > COMMON_MIN && containing as f64 > COMMON_SHARE * total as f64;
-        if containing > 0 && !common {
+        total = chunks;
+        if containing == 0 {
+            if fuzzy::correctable(w) {
+                unknown.push(w);
+            }
+        } else if !too_common(containing, total) {
             found.push((containing, i, w));
         }
     }
     found.sort_unstable();
-    Ok(found
-        .into_iter()
-        .take(MAX_TERMS)
-        .map(|(_, _, w)| w.clone())
-        .collect())
+    found.truncate(MAX_TERMS);
+    let exact = found.len();
+    let mut out: Vec<String> = found.into_iter().map(|(_, _, w)| w.clone()).collect();
+    if exact >= MIN_TERMS {
+        let mut corrected: Vec<(i64, usize, &String)> = Vec::new();
+        for (i, w) in unknown.into_iter().take(MAX_CORRECTIONS).enumerate() {
+            let meant = corrector.suggest(w)?;
+            if meant.is_empty() {
+                continue;
+            }
+            let unit = Unit::AnyOf {
+                typed: w.clone(),
+                words: meant,
+            };
+            let containing = search::chunks_matching(store, &unit)?;
+            if containing > 0 && !too_common(containing, total) {
+                corrected.push((containing, i, w));
+            }
+        }
+        corrected.sort_unstable();
+        out.extend(
+            corrected
+                .into_iter()
+                .take(MAX_TERMS - exact)
+                .map(|(_, _, w)| w.clone()),
+        );
+    }
+    Ok(Terms { words: out, exact })
+}
+
+/// The words a prompt is searched for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Terms {
+    /// Indexed words first, then likely typos of indexed words.
+    pub words: Vec<String>,
+    /// How many of `words` are in the index as typed.
+    pub exact: usize,
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn too_common(containing: i64, total: i64) -> bool {
+    containing > COMMON_MIN && containing as f64 > COMMON_SHARE * total as f64
 }
 
 #[cfg(test)]
