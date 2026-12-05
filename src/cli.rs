@@ -46,7 +46,12 @@ pub enum Command {
     Search(SearchArgs),
     /// Search and pack results into a token budget (what agents call)
     Recall {
-        query: String,
+        /// The question. Give 2 to 3 phrasings of it (the user's words, the
+        /// technical term, a broader term) as separate arguments to search
+        /// them together: one budget, each note once, and notes several
+        /// phrasings find rank higher.
+        #[arg(required = true, num_args = 1.., value_name = "QUERY")]
+        query: Vec<String>,
         #[arg(long, default_value_t = 1500)]
         budget: usize,
         #[arg(long)]

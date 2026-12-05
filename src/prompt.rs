@@ -268,6 +268,7 @@ pub fn run(store: &Store, prompt: &str, session: &Session<'_>) -> Result<Outcome
                     path: h.display_path,
                     file,
                     known,
+                    found_by: Vec::new(),
                 },
             }
         })
