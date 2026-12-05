@@ -40,6 +40,7 @@ pub mod cli;
 pub mod config;
 pub mod context;
 pub mod error;
+pub mod fuzzy;
 pub mod get;
 pub mod hooks;
 pub mod index;

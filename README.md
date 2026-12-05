@@ -171,7 +171,9 @@ unchanged run about 10 ms.
 
 ## Searching
 
-The agent writes the query; kvault does no expansion of its own.
+The agent writes the query. kvault adds two forms of matching on its own, both
+deterministic: word stems (`running` finds "run", `policies` finds "policy") and typo
+correction (`kubrenetes` is searched as `kubernetes`, and the output says so).
 
 ```
 kvault search "lambda cold start"            # bare words: any may match, each prefix-matched
@@ -183,8 +185,14 @@ kvault search ... --project vllm --kind memory --path 'research/*' --since 30d
 kvault search ... --format cli|json|md|paths|ids --explain --per-chunk -n 20
 ```
 
-Four streams run independently and are fused by reciprocal rank fusion (k=60): all-terms
-FTS (weight 2), any-term FTS, exact title match, and tag match. Exclusions (`-word`, `-tag:x`,
+Five streams run independently and are fused by reciprocal rank fusion (k=60): all-terms
+FTS (weight 2), any-term FTS, all-terms by stem (a second FTS table holding Snowball
+English stems, weight 1), exact title match, and tag match. A note with the literal words
+also ranks in the literal streams, so it tends to outrank one that only shares their stems. A query word of five or more letters that matches no
+indexed word, not as a prefix and not by its stem, is replaced by the nearest indexed
+words (one edit, or two from eight letters; a swap of two letters counts as one) before
+any stream runs. Words that exist, quoted words, words with digits or accents, and `lex:`
+queries are never corrected, and quoted words and phrases are not stemmed. Exclusions (`-word`, `-tag:x`,
 `NOT` inside `lex:`) apply to every stream; a flag from a pasted command (`--release`, `-s`,
 `-1`) is searched for, not excluded. A small authority multiplier (0.85–1.15) from the
 root weight and `pinned: true` breaks ties, and files matching a root's `demote` globs take a

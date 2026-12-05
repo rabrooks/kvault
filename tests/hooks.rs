@@ -1115,6 +1115,30 @@ fn prompt_is_searched_in_shadow_and_a_later_use_is_reported() {
 }
 
 #[test]
+fn a_prompt_with_typos_is_scored_as_corrected() {
+    let e = env(None);
+    let prompt = serde_json::json!({"session_id":"sess-typo","cwd":e.fx.base.join("proj-b"),
+        "prompt":"How should we tune lambda cold strat with provisoned concurency?"})
+    .to_string();
+    assert_eq!(e.hook("prompt", &prompt), serde_json::json!({}));
+    let log = query_log(&e);
+    let searched = &log[0];
+    assert_eq!(searched["would_add"], true, "{searched}");
+    let plan = searched["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| {
+            h["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("proj-a/notes/plan.md")
+        })
+        .unwrap_or_else(|| panic!("{searched}"));
+    assert_eq!(plan["add"], true, "{plan}");
+}
+
+#[test]
 fn prompt_search_can_be_turned_off() {
     let mut fx = fixture();
     fx.config.prompt_search.mode = kvault::config::PromptSearchMode::Off;

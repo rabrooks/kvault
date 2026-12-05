@@ -328,7 +328,14 @@ fn stale_files_are_flagged_not_misquoted() {
     f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(10))
         .unwrap();
 
-    let snip = render::snippet(&hit, &["sqlite".into()]).unwrap();
+    let snip = render::snippet(
+        &hit,
+        &render::Needles {
+            literal: vec!["sqlite".into()],
+            stems: Vec::new(),
+        },
+    )
+    .unwrap();
     assert!(snip.stale);
     let out = get::run(&fx.store, &Target::Id(hit.chunk.id.clone()), false).unwrap();
     assert!(out.contains("[stale"), "{out}");
@@ -336,7 +343,14 @@ fn stale_files_are_flagged_not_misquoted() {
     // Reindexing clears the flag.
     index::run(&fx.config, &mut fx.store, &IndexOptions::default()).unwrap();
     let hit = run(&fx, "architecture", &opts()).remove(0);
-    let snip = render::snippet(&hit, &["sqlite".into()]).unwrap();
+    let snip = render::snippet(
+        &hit,
+        &render::Needles {
+            literal: vec!["sqlite".into()],
+            stems: Vec::new(),
+        },
+    )
+    .unwrap();
     assert!(!snip.stale);
 }
 
@@ -570,4 +584,259 @@ fn list_root_ignores_a_trailing_slash() {
     let plain = count(root.to_string_lossy().into_owned());
     assert!(plain > 0);
     assert_eq!(count(format!("{}/", root.display())), plain);
+}
+
+fn corrections(fx: &Fixture, q: &str) -> Vec<(String, Vec<String>)> {
+    search::run(&fx.store, &Query::parse(q), &opts())
+        .unwrap()
+        .corrections
+        .into_iter()
+        .map(|c| (c.typed, c.matched))
+        .collect()
+}
+
+#[test]
+fn a_misspelled_word_is_searched_as_the_indexed_word_nearest_it() {
+    let fx = fixture();
+    let hits = run(&fx, "kubrenetes autoscaler", &opts());
+    assert_eq!(
+        paths(&hits).first(),
+        Some(&"other.md"),
+        "{:?}",
+        paths(&hits)
+    );
+    assert_eq!(
+        corrections(&fx, "kubrenetes autoscaler"),
+        vec![("kubrenetes".to_owned(), vec!["kubernetes".to_owned()])]
+    );
+    // Two edits are allowed from eight letters: a swap and a dropped letter.
+    let hits = run(&fx, "autsocaler", &opts());
+    assert_eq!(paths(&hits), vec!["other.md"]);
+    // The strict stream sees the correction too, so the note holding every
+    // word still outranks one holding only the correct word.
+    let streams: Vec<&str> = run(&fx, "kubrenetes autoscaler", &opts())[0]
+        .explain
+        .streams
+        .iter()
+        .map(|s| s.stream)
+        .collect();
+    assert!(streams.contains(&"strict"), "{streams:?}");
+}
+
+#[test]
+fn indexed_short_quoted_and_lex_words_are_never_corrected() {
+    let fx = fixture();
+    // Indexed, even if rare.
+    assert!(corrections(&fx, "tantivy").is_empty());
+    // A prefix of an indexed word matches it already.
+    assert!(corrections(&fx, "kuber").is_empty());
+    // An indexed stem: `reacting` is not in the text, `reacts` is.
+    assert!(corrections(&fx, "reacting").is_empty());
+    // Too short to correct with any confidence: often an acronym.
+    assert!(corrections(&fx, "pdo").is_empty());
+    assert!(corrections(&fx, "posd").is_empty());
+    // Digits mark identifiers and versions.
+    assert!(corrections(&fx, "kubernetes2").is_empty());
+    // Quoted and raw `FTS5` queries are exact by request: no correction and
+    // no stemming.
+    assert!(corrections(&fx, "\"kubrenetes\"").is_empty());
+    assert!(run(&fx, "\"kubrenetes\"", &opts()).is_empty());
+    assert!(run(&fx, "\"kubernet\"", &opts()).is_empty());
+    assert!(corrections(&fx, "lex: kubrenetes").is_empty());
+    // A misspelling that shares the right word's stem needs no correction:
+    // the stem stream already finds it.
+    assert!(corrections(&fx, "kubernets").is_empty());
+    let found = paths(&run(&fx, "kubernets", &opts()))
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert_eq!(found, paths(&run(&fx, "kubernetes", &opts())));
+    // Nothing near enough: left alone, and nothing matches.
+    assert!(corrections(&fx, "zzyzx").is_empty());
+}
+
+#[test]
+fn stems_match_forms_prefix_matching_cannot() {
+    let fx = fixture();
+    // The note says "mitigated"; `mitigating*` does not reach it, its stem does.
+    let hits = run(&fx, "mitigating", &opts());
+    assert_eq!(paths(&hits), vec!["lambda-timeouts.md"]);
+    // The note says "reacts" and "pressure".
+    let hits = run(&fx, "reacting pressures", &opts());
+    assert_eq!(paths(&hits).first(), Some(&"other.md"));
+    let streams: Vec<&str> = hits[0].explain.streams.iter().map(|s| s.stream).collect();
+    assert!(streams.contains(&"stem"), "{streams:?}");
+    // Exclusions name literal words and still apply to stem matches.
+    assert!(run(&fx, "reacting -kubernetes", &opts()).is_empty());
+}
+
+#[test]
+fn a_literal_match_outranks_a_stem_only_match() {
+    let fx = fixture();
+    write(
+        &fx.base.join("proj-b/notes/scaling.md"),
+        "# Scaling\n\nThe scheduler scaled the workers once, then the scale settled.\n",
+    );
+    write(
+        &fx.base.join("proj-b/notes/scales.md"),
+        "# Notes\n\nThe workers scales were adjusted twice over the quarter.\n",
+    );
+    let mut store = fx.store;
+    index::run(&fx.config, &mut store, &IndexOptions::default()).unwrap();
+    let fx = Fixture { store, ..fx };
+    let hits = run(&fx, "scales", &opts());
+    assert_eq!(
+        paths(&hits).first(),
+        Some(&"scales.md"),
+        "{:?}",
+        paths(&hits)
+    );
+}
+
+#[test]
+fn an_index_from_before_stemming_is_rebuilt_on_the_next_run() {
+    let fx = fixture();
+    let db = fx.base.join("index.db");
+    {
+        // Undo v7 by hand: what a database written by kvault 0.5 holds.
+        let conn = fx.store.conn();
+        conn.execute_batch(
+            "DROP TABLE chunks_stem_vocab; DROP TABLE chunks_vocab; DROP TABLE chunks_stem;
+             PRAGMA user_version = 6;",
+        )
+        .unwrap();
+    }
+    let config = fx.config.clone();
+    drop(fx.store);
+    let mut store = kvault::store::Store::open(&db).unwrap();
+    index::run(&config, &mut store, &IndexOptions::default()).unwrap();
+    let hits = search::run(&store, &Query::parse("mitigating"), &opts())
+        .unwrap()
+        .hits;
+    assert_eq!(paths(&hits), vec!["lambda-timeouts.md"]);
+    let fixed = search::run(&store, &Query::parse("kubrenetes"), &opts()).unwrap();
+    assert_eq!(fixed.corrections.len(), 1);
+}
+
+#[test]
+fn cli_output_names_the_correction() {
+    let fx = fixture();
+    cli(&fx)
+        .args(["search", "kubrenetes pods"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Searched for \"kubernetes\" in place of \"kubrenetes\".",
+        ));
+    cli(&fx)
+        .args(["recall", "kubrenetes pods"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("in place of \"kubrenetes\""));
+}
+
+#[test]
+fn a_memory_index_line_stays_below_its_target_on_a_stem_match() {
+    let fx = fixture();
+    write(
+        &fx.base
+            .join("mem/-Users-x-Projects-proj-a/memory/MEMORY.md"),
+        "- [Lambda timeouts](lambda-timeouts.md) — cold start mitigated by a warm ping\n\
+         - [Decision one](decision-one.md) — sqlite over tantivy\n",
+    );
+    let mut store = fx.store;
+    index::run(&fx.config, &mut store, &IndexOptions::default()).unwrap();
+    let fx = Fixture { store, ..fx };
+    // Both match "mitigating" only by stem.
+    let hits = run(&fx, "mitigating", &opts());
+    let order = paths(&hits);
+    let target = order.iter().position(|p| *p == "lambda-timeouts.md");
+    let index = order.iter().position(|p| *p == "MEMORY.md");
+    assert!(target.is_some() && index.is_some(), "{order:?}");
+    assert!(target < index, "{order:?}");
+}
+
+#[test]
+fn accented_words_are_matched_not_corrected() {
+    let fx = fixture();
+    write(
+        &fx.base.join("proj-b/notes/office.md"),
+        "# Office\n\nThe Zürich office runs the ingestion jobs overnight.\n",
+    );
+    let mut store = fx.store;
+    index::run(&fx.config, &mut store, &IndexOptions::default()).unwrap();
+    let fx = Fixture { store, ..fx };
+    assert!(corrections(&fx, "zürich").is_empty());
+    assert_eq!(paths(&run(&fx, "zürich", &opts())), vec!["office.md"]);
+}
+
+#[test]
+fn quoted_phrases_are_not_stemmed() {
+    let fx = fixture();
+    // The note says "reacts to"; the stems of `"react to"` would match it.
+    assert!(run(&fx, "\"react to\"", &opts()).is_empty());
+    assert_eq!(paths(&run(&fx, "\"reacts to\"", &opts())), vec!["other.md"]);
+}
+
+#[test]
+fn a_stem_only_hit_shows_the_line_that_matched() {
+    let fx = fixture();
+    write(
+        &fx.base.join("proj-b/notes/ops.md"),
+        "# Ops\n\nA first line about the weekly schedule and nothing else.\n\
+         The deploy was rolled back after the health check failed.\n",
+    );
+    let mut store = fx.store;
+    index::run(&fx.config, &mut store, &IndexOptions::default()).unwrap();
+    let fx = Fixture { store, ..fx };
+    cli(&fx)
+        .args(["search", "deploying"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("The deploy was rolled back"));
+}
+
+#[test]
+fn json_output_keeps_the_query_as_typed() {
+    let fx = fixture();
+    let out = cli(&fx)
+        .args(["search", "kubrenetes", "--format", "json"])
+        .assert()
+        .success();
+    let json: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(json["query"]["positive"][0]["Term"]["word"], "kubrenetes");
+    assert_eq!(json["corrections"][0]["matched"][0], "kubernetes");
+}
+
+#[test]
+fn prompt_typos_only_refine_a_prompt_that_already_matches() {
+    use kvault::fuzzy::Corrector;
+    use kvault::prompt::{self, Terms};
+    let fx = fixture();
+    let words = |ws: &[&str]| ws.iter().map(|&w| w.to_owned()).collect::<Vec<_>>();
+    // "phrases" is one edit from the indexed "phases" and "worked" from
+    // "worker": ordinary words, not typos. Alone they must not qualify.
+    let alone = prompt::terms(
+        &fx.store,
+        &words(&["phrases", "worked"]),
+        &mut Corrector::new(&fx.store),
+    )
+    .unwrap();
+    assert_eq!(
+        alone,
+        Terms {
+            words: Vec::new(),
+            exact: 0
+        }
+    );
+    // With two indexed words the likely typo is added after them, and is
+    // not counted as indexed.
+    let refined = prompt::terms(
+        &fx.store,
+        &words(&["provisioned", "autoscaler", "phrases"]),
+        &mut Corrector::new(&fx.store),
+    )
+    .unwrap();
+    assert_eq!(refined.exact, 2, "{refined:?}");
+    assert_eq!(refined.words.last().map(String::as_str), Some("phrases"));
 }

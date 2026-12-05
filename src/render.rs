@@ -7,9 +7,10 @@ use serde::Serialize;
 
 use crate::cli::SearchFormat;
 use crate::error::Result;
+use crate::fuzzy::{self, Correction};
 use crate::get;
 use crate::pack::truncate;
-use crate::search::{Hit, SearchResult};
+use crate::search::{self, Hit, Query, SearchResult};
 
 /// Longest snippet line printed, in characters.
 const SNIPPET_CHARS: usize = 160;
@@ -25,9 +26,12 @@ pub struct Snippet {
 
 /// Pick a snippet for a hit. A missing or unreadable file yields `None`.
 #[must_use]
-pub fn snippet(h: &Hit, needles: &[String]) -> Option<Snippet> {
+pub fn snippet(h: &Hit, needles: &Needles) -> Option<Snippet> {
     let text = get::read_chunk(&h.chunk).ok()?;
     let mut fallback: Option<(u32, &str)> = None;
+    // A chunk that matched only by stem has no line with a literal needle:
+    // the first line sharing a stem with the query, before the first line.
+    let mut by_stem: Option<(u32, &str)> = None;
     for (i, line) in text.text.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -38,20 +42,48 @@ pub fn snippet(h: &Hit, needles: &[String]) -> Option<Snippet> {
         if fallback.is_none() && !is_heading {
             fallback = Some((n, trimmed));
         }
+        if is_heading {
+            continue;
+        }
         let lower = trimmed.to_lowercase();
-        if !is_heading && needles.iter().any(|t| lower.contains(t.as_str())) {
+        if needles.literal.iter().any(|t| lower.contains(t.as_str())) {
             return Some(Snippet {
                 line: n,
                 text: truncate(trimmed, SNIPPET_CHARS),
                 stale: text.stale,
             });
         }
+        if by_stem.is_none()
+            && !needles.stems.is_empty()
+            && search::alnum_runs(trimmed)
+                .iter()
+                .any(|w| needles.stems.contains(&fuzzy::stem(w)))
+        {
+            by_stem = Some((n, trimmed));
+        }
     }
-    fallback.map(|(line, t)| Snippet {
+    by_stem.or(fallback).map(|(line, t)| Snippet {
         line,
         text: truncate(t, SNIPPET_CHARS),
         stale: text.stale,
     })
+}
+
+/// What [`snippet`] looks for in a chunk's lines: the query's words and
+/// phrases as substrings, then its words' stems.
+pub struct Needles {
+    pub literal: Vec<String>,
+    pub stems: Vec<String>,
+}
+
+impl Needles {
+    #[must_use]
+    pub fn of(query: &Query) -> Self {
+        Self {
+            literal: query.needles(),
+            stems: query.stems(),
+        }
+    }
 }
 
 /// Render a search result in the requested format.
@@ -59,7 +91,7 @@ pub fn snippet(h: &Hit, needles: &[String]) -> Option<Snippet> {
 /// # Errors
 /// Returns an error only if JSON serialisation fails.
 pub fn render(result: &SearchResult, format: SearchFormat, explain: bool) -> Result<String> {
-    let needles = result.query.needles();
+    let needles = Needles::of(&result.searched);
     let out = match format {
         SearchFormat::Cli => cli(result, &needles, explain),
         SearchFormat::Md => md(result, &needles),
@@ -88,8 +120,11 @@ fn lines<'a>(items: impl Iterator<Item = &'a str>) -> String {
     })
 }
 
-fn cli(result: &SearchResult, needles: &[String], explain: bool) -> String {
+fn cli(result: &SearchResult, needles: &Needles, explain: bool) -> String {
     let mut out = String::new();
+    if let Some(line) = fuzzy::describe(&result.corrections) {
+        let _ = writeln!(out, "{line}");
+    }
     if result.hits.is_empty() {
         out.push_str("no results\n");
     }
@@ -130,9 +165,9 @@ fn cli(result: &SearchResult, needles: &[String], explain: bool) -> String {
             out,
             "query: {}\nstreams: {}\ncandidates: {}",
             result
-                .query
+                .searched
                 .fts_loose()
-                .unwrap_or_else(|| result.query.raw.clone()),
+                .unwrap_or_else(|| result.searched.raw.clone()),
             result
                 .timings
                 .iter()
@@ -181,8 +216,11 @@ fn ms(d: Duration) -> String {
     format!("{:.1}ms", d.as_secs_f64() * 1000.0)
 }
 
-fn md(result: &SearchResult, needles: &[String]) -> String {
+fn md(result: &SearchResult, needles: &Needles) -> String {
     let mut out = String::new();
+    if let Some(line) = fuzzy::describe(&result.corrections) {
+        let _ = writeln!(out, "{line}\n");
+    }
     if result.hits.is_empty() {
         out.push_str("No results.\n");
     }
@@ -215,14 +253,17 @@ struct JsonHit<'a> {
 #[derive(Serialize)]
 struct JsonOut<'a> {
     query: &'a crate::search::Query,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    corrections: &'a [Correction],
     hits: Vec<JsonHit<'a>>,
     candidates: usize,
     timings_ms: Vec<(String, f64)>,
 }
 
-fn json(result: &SearchResult, needles: &[String]) -> Result<String> {
+fn json(result: &SearchResult, needles: &Needles) -> Result<String> {
     let out = JsonOut {
         query: &result.query,
+        corrections: &result.corrections,
         hits: result
             .hits
             .iter()

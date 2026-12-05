@@ -25,6 +25,7 @@ use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
+use crate::fuzzy;
 use crate::markdown::{self, Parsed};
 use crate::roots::{self, Root, RootKind};
 use crate::store::{PROJECT_ALIASES_KEY, Store};
@@ -252,14 +253,18 @@ pub fn prune_absent_team_roots(config: &Config, store: &mut Store) -> Result<usi
 }
 
 /// Delete a root and everything indexed under it. The `FTS` rows go first:
-/// the contentless table has no foreign key to cascade through.
+/// the contentless tables have no foreign key to cascade through.
 fn prune_root(tx: &Transaction<'_>, path: &str) -> Result<()> {
-    tx.execute(
-        "DELETE FROM chunks_fts WHERE rowid IN (
-             SELECT c.id FROM chunks c JOIN docs d ON d.id = c.doc_id
-             JOIN roots r ON r.id = d.root_id WHERE r.path = ?1)",
-        params![path],
-    )?;
+    for table in ["chunks_fts", "chunks_stem"] {
+        tx.execute(
+            &format!(
+                "DELETE FROM {table} WHERE rowid IN (
+                     SELECT c.id FROM chunks c JOIN docs d ON d.id = c.doc_id
+                     JOIN roots r ON r.id = d.root_id WHERE r.path = ?1)"
+            ),
+            params![path],
+        )?;
+    }
     tx.execute("DELETE FROM roots WHERE path = ?1", params![path])?;
     Ok(())
 }
@@ -687,6 +692,10 @@ fn replace_doc(
     let mut ins_fts = tx.prepare_cached(
         "INSERT INTO chunks_fts(rowid, title, heading_path, body, path) VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
+    let mut ins_stem = tx.prepare_cached(
+        "INSERT INTO chunks_stem(rowid, title, heading_path, body) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    let stem_title = fuzzy::stem_text(&fts_title);
     for c in &parsed.chunks {
         let body = &text[c.byte_start..c.byte_end];
         let chunk_hash = chunk_hash(&file.abs_path.to_string_lossy(), &c.heading_path, body);
@@ -709,6 +718,12 @@ fn replace_doc(
             c.heading_path,
             body,
             file.rel_path
+        ])?;
+        ins_stem.execute(params![
+            chunk_id,
+            stem_title,
+            fuzzy::stem_text(&c.heading_path),
+            fuzzy::stem_text(body)
         ])?;
         report.chunks += 1;
     }
@@ -750,10 +765,14 @@ fn chunk_hash(abs_path: &str, heading_path: &str, body: &str) -> String {
 }
 
 fn clear_doc_children(tx: &Transaction<'_>, id: i64) -> Result<()> {
-    tx.execute(
-        "DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM chunks WHERE doc_id = ?1)",
-        params![id],
-    )?;
+    for table in ["chunks_fts", "chunks_stem"] {
+        tx.execute(
+            &format!(
+                "DELETE FROM {table} WHERE rowid IN (SELECT id FROM chunks WHERE doc_id = ?1)"
+            ),
+            params![id],
+        )?;
+    }
     // Observations before chunks, so the chunk delete has nothing to cascade to.
     tx.execute("DELETE FROM observations WHERE doc_id = ?1", params![id])?;
     tx.execute("DELETE FROM chunks WHERE doc_id = ?1", params![id])?;

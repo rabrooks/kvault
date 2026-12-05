@@ -33,6 +33,7 @@ use rusqlite::{ToSql, params_from_iter};
 use serde::Serialize;
 
 use crate::error::{Error, Result};
+use crate::fuzzy::{Correction, Corrector};
 use crate::get::{CHUNK_REF_COLUMNS, ChunkRef, DocRef, chunk_ref_from_row};
 use crate::store::Store;
 
@@ -42,6 +43,12 @@ pub const RRF_K: f64 = 60.0;
 const CANDIDATES: usize = 200;
 /// `bm25()` column weights: title, `heading_path`, body, path.
 const BM25_WEIGHTS: &str = "4.0, 2.5, 1.0, 1.5";
+/// Weight of the stem stream, equal to the any-term literal stream. On the
+/// bench 0.75 and 0.5 each moved one inflected query off the top place, and
+/// the literal streams' own contributions already favour the literal words.
+const STEM_WEIGHT: f64 = 1.0;
+/// The same weights for `chunks_stem`, which has no path column.
+const STEM_BM25_WEIGHTS: &str = "4.0, 2.5, 1.0";
 /// Authority multiplier bounds. Under RRF with `k = 60`, rank 1 and rank 10
 /// differ by about 15%, so a multiplier band wider than that lets a root's
 /// weight outvote the text ranking entirely (measured on the bench: a 1.5x
@@ -111,8 +118,12 @@ pub struct SearchOptions {
 pub enum Unit {
     /// A single word; `prefix` means `word*`.
     Term { word: String, prefix: bool },
-    /// Consecutive words, from quotes or a compound token like `src/lib.rs`.
-    Phrase(Vec<String>),
+    /// Consecutive words, from quotes (`quoted`) or a compound token like
+    /// `src/lib.rs`.
+    Phrase { words: Vec<String>, quoted: bool },
+    /// A typed word that matched nothing, replaced by the indexed words
+    /// nearest to it (see [`crate::fuzzy`]); any of them matches.
+    AnyOf { typed: String, words: Vec<String> },
 }
 
 impl Unit {
@@ -123,8 +134,56 @@ impl Unit {
                 word,
                 prefix: false,
             } => format!("\"{word}\""),
-            Self::Phrase(words) => format!("\"{}\"", words.join(" ")),
+            Self::Phrase { words, .. } => format!("\"{}\"", words.join(" ")),
+            Self::AnyOf { words, .. } => any_of(words.iter().map(|w| format!("\"{w}\""))),
         }
+    }
+
+    /// Quoted text: exact by request. A phrase records it; for a word, the
+    /// parser prefix-matches every unquoted word of [`PREFIX_MIN_LEN`] or
+    /// more characters, so a longer word that is not prefix-matched was
+    /// quoted.
+    fn is_quoted(&self) -> bool {
+        match self {
+            Self::Term { word, prefix } => !prefix && word.chars().count() >= PREFIX_MIN_LEN,
+            Self::Phrase { quoted, .. } => *quoted,
+            Self::AnyOf { .. } => false,
+        }
+    }
+
+    /// The unit with each word reduced to its stem and never prefix-matched
+    /// (the stem already stands for every ending), to test against stems.
+    /// `None` for quoted text, which must match as typed.
+    fn stemmed(&self) -> Option<Self> {
+        if self.is_quoted() {
+            return None;
+        }
+        let stem_all = |words: &[String]| words.iter().map(|w| crate::fuzzy::stem(w)).collect();
+        Some(match self {
+            Self::Term { word, .. } => Self::Term {
+                word: crate::fuzzy::stem(word),
+                prefix: false,
+            },
+            Self::Phrase { words, .. } => Self::Phrase {
+                words: stem_all(words),
+                quoted: false,
+            },
+            Self::AnyOf { typed, words } => Self::AnyOf {
+                typed: typed.clone(),
+                words: stem_all(words),
+            },
+        })
+    }
+
+    /// The unit as an expression over `chunks_stem`; `None` for quoted text.
+    fn stem_fts(&self) -> Option<String> {
+        self.stemmed().map(|u| u.fts())
+    }
+
+    /// Whether the unit occurs in `runs`, literally or by stem: `stems` are
+    /// the stems of `runs`. What the literal and stem streams together match.
+    fn in_runs_or_stems(&self, runs: &[String], stems: &[String]) -> bool {
+        self.in_runs(runs) || self.stemmed().is_some_and(|u| u.in_runs(stems))
     }
 
     /// Whether the unit occurs in `runs`, the lowercase alphanumeric runs of
@@ -135,12 +194,13 @@ impl Unit {
             Self::Term { word, prefix } => runs
                 .iter()
                 .any(|r| r == word || (*prefix && r.starts_with(word.as_str()))),
-            Self::Phrase(words) => {
+            Self::Phrase { words, .. } => {
                 !words.is_empty()
                     && runs
                         .windows(words.len())
                         .any(|w| w.iter().zip(words).all(|(a, b)| a == b))
             }
+            Self::AnyOf { words, .. } => runs.iter().any(|r| words.contains(r)),
         }
     }
 
@@ -148,8 +208,19 @@ impl Unit {
     fn needle(&self) -> String {
         match self {
             Self::Term { word, .. } => word.clone(),
-            Self::Phrase(words) => words.join(" "),
+            Self::Phrase { words, .. } => words.join(" "),
+            Self::AnyOf { words, .. } => words.first().cloned().unwrap_or_default(),
         }
+    }
+}
+
+/// `FTS5` alternatives: one bare, several as a parenthesised `OR`.
+fn any_of(alternatives: impl Iterator<Item = String>) -> String {
+    let parts: Vec<String> = alternatives.collect();
+    if parts.len() == 1 {
+        parts.into_iter().next().unwrap_or_default()
+    } else {
+        format!("({})", parts.join(" OR "))
     }
 }
 
@@ -215,7 +286,10 @@ impl Query {
                         word,
                     }
                 }
-                _ => Unit::Phrase(words),
+                _ => Unit::Phrase {
+                    words,
+                    quoted: tok.quoted,
+                },
             };
             if tok.negated {
                 q.negative.push(unit);
@@ -248,7 +322,43 @@ impl Query {
         for u in &self.positive {
             match u {
                 Unit::Term { word, .. } => out.push(word.clone()),
-                Unit::Phrase(ws) => out.extend(ws.iter().cloned()),
+                Unit::Phrase { words: ws, .. } | Unit::AnyOf { words: ws, .. } => {
+                    out.extend(ws.iter().cloned());
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Words to look up as tags: as [`Query::words`], but a correction
+    /// contributes only its nearest word. Documents are ranked by how many
+    /// tags match, and one typed word must not count as several.
+    #[must_use]
+    pub fn tag_words(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for u in &self.positive {
+            match u {
+                Unit::Term { word, .. } => out.push(word.clone()),
+                Unit::Phrase { words, .. } => out.extend(words.iter().cloned()),
+                Unit::AnyOf { words, .. } => out.extend(words.first().cloned()),
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Stems of the words of every positive unit not quoted, for picking a
+    /// snippet line in a chunk that matched only by stem.
+    #[must_use]
+    pub fn stems(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for u in self.positive.iter().filter_map(Unit::stemmed) {
+            match u {
+                Unit::Term { word, .. } => out.push(word),
+                Unit::Phrase { words, .. } | Unit::AnyOf { words, .. } => out.extend(words),
             }
         }
         out.sort();
@@ -296,6 +406,23 @@ impl Query {
             return None;
         }
         self.join_fts(" AND ")
+    }
+
+    /// Expression over `chunks_stem` requiring every positive unit's stems.
+    /// Exclusions are left to the caller: they name literal words, which the
+    /// stem table does not hold. `None` for a `lex:` query or one with a
+    /// quoted word, both exact by request.
+    #[must_use]
+    pub fn fts_stem(&self) -> Option<String> {
+        if self.lexical.is_some() || self.positive.is_empty() {
+            return None;
+        }
+        let pos: Vec<String> = self
+            .positive
+            .iter()
+            .map(Unit::stem_fts)
+            .collect::<Option<_>>()?;
+        Some(format!("({})", pos.join(" AND ")))
     }
 
     fn join_fts(&self, op: &str) -> Option<String> {
@@ -384,7 +511,7 @@ fn scan(s: &str) -> Vec<RawToken> {
 
 /// Lowercase alphanumeric runs, the same units the `unicode61` tokenizer
 /// produces, so `DEC-0054` and `src/lib.rs` become phrases of their parts.
-fn alnum_runs(s: &str) -> Vec<String> {
+pub(crate) fn alnum_runs(s: &str) -> Vec<String> {
     s.split(|c: char| !c.is_alphanumeric())
         .filter(|p| !p.is_empty())
         .map(str::to_lowercase)
@@ -439,7 +566,10 @@ fn lex_units(expr: &str) -> (Vec<Unit>, Vec<Unit>) {
                 word: words.into_iter().next().unwrap_or_default(),
                 prefix,
             },
-            _ => Unit::Phrase(words),
+            _ => Unit::Phrase {
+                words,
+                quoted: tok.quoted,
+            },
         };
         if std::mem::take(&mut negate_next) {
             negative.push(unit);
@@ -457,8 +587,8 @@ pub fn is_stopword(w: &str) -> bool {
 }
 
 /// How many chunks contain `word`, matched the way a bare query word is
-/// (prefix-matched from [`PREFIX_MIN_LEN`] characters), and how many
-/// chunks there are. `None` for a word a query would not search for.
+/// (prefix-matched from [`PREFIX_MIN_LEN`] characters, or by its stem), and
+/// how many chunks there are. `None` for a word a query would not search for.
 ///
 /// # Errors
 /// Returns an error if the index cannot be queried.
@@ -471,12 +601,39 @@ pub fn chunks_containing(store: &Store, word: &str) -> Result<Option<(i64, i64)>
     let total = conn
         .prepare_cached("SELECT COUNT(*) FROM chunks")?
         .query_row([], |r| r.get::<_, i64>(0))?;
-    let containing = conn
-        .prepare_cached("SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH ?1")
+    Ok(Some((chunks_matching(store, unit)?, total)))
+}
+
+/// How many chunks contain `unit`, literally or by its stems, the way a
+/// search matches it.
+///
+/// # Errors
+/// Returns an error if the index cannot be queried.
+pub fn chunks_matching(store: &Store, unit: &Unit) -> Result<i64> {
+    let (matching, exprs) = unit_matching(unit, false);
+    store
+        .conn()
+        .prepare_cached(&format!("SELECT COUNT(*) FROM ({matching})"))
         .map_err(fts_error)?
-        .query_row([unit.fts()], |r| r.get::<_, i64>(0))
-        .map_err(fts_error)?;
-    Ok(Some((containing, total)))
+        .query_row(params_from_iter(&exprs), |r| r.get::<_, i64>(0))
+        .map_err(fts_error)
+}
+
+/// SQL selecting the rowids of chunks that contain `unit`, literally or by
+/// its stems, with the expressions to bind. Quoted text, and every unit of
+/// a `lex:` query (`exact`), matches literally only.
+fn unit_matching(unit: &Unit, exact: bool) -> (&'static str, Vec<String>) {
+    match unit.stem_fts().filter(|_| !exact) {
+        Some(stem) => (
+            "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?1
+             UNION SELECT rowid FROM chunks_stem WHERE chunks_stem MATCH ?2",
+            vec![unit.fts(), stem],
+        ),
+        None => (
+            "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?1",
+            vec![unit.fts()],
+        ),
+    }
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -549,7 +706,13 @@ impl Hit {
 /// Everything a search produced.
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchResult {
+    /// The query as typed.
     pub query: Query,
+    /// The query as searched: typed words that matched nothing replaced by
+    /// their corrections. Score and highlight hits against this one.
+    pub searched: Query,
+    /// Typed words that matched nothing and what was searched instead.
+    pub corrections: Vec<Correction>,
     pub hits: Vec<Hit>,
     /// Per-stream wall time, in the order the streams ran.
     pub timings: Vec<(String, Duration)>,
@@ -580,26 +743,28 @@ pub fn coverage(store: &Store, query: &Query, chunk_ids: &[i64]) -> Result<Optio
         .map(i64::to_string)
         .collect::<Vec<_>>()
         .join(", ");
-    let mut count = conn
-        .prepare_cached("SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH ?1")
-        .map_err(fts_error)?;
-    let mut among = conn
-        .prepare(&format!(
-            "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?1 AND rowid IN ({ids})"
-        ))
-        .map_err(fts_error)?;
+    // A unit is in a chunk when its words are, literally or by stem: the
+    // stem stream can rank a chunk that holds only `run` for `running`, and
+    // that chunk does contain what was asked.
     let mut found = vec![0.0; chunk_ids.len()];
     let mut all = 0.0;
     for unit in &query.positive {
-        let expr = unit.fts();
+        let (matching, exprs) = unit_matching(unit, query.lexical.is_some());
         #[allow(clippy::cast_precision_loss)]
-        let containing = count
-            .query_row([&expr], |r| r.get::<_, i64>(0))
+        let containing = conn
+            .prepare_cached(&format!("SELECT COUNT(*) FROM ({matching})"))
+            .map_err(fts_error)?
+            .query_row(params_from_iter(&exprs), |r| r.get::<_, i64>(0))
             .map_err(fts_error)? as f64;
         let weight = (1.0 + total / (1.0 + containing)).ln();
         all += weight;
+        let mut among = conn
+            .prepare(&format!(
+                "SELECT rowid FROM ({matching}) WHERE rowid IN ({ids})"
+            ))
+            .map_err(fts_error)?;
         let rows = among
-            .query_map([&expr], |r| r.get::<_, i64>(0))
+            .query_map(params_from_iter(&exprs), |r| r.get::<_, i64>(0))
             .map_err(fts_error)?;
         for id in rows {
             let id = id.map_err(fts_error)?;
@@ -729,6 +894,9 @@ pub fn run(store: &Store, query: &Query, opts: &SearchOptions) -> Result<SearchR
     if query.is_empty() {
         return Err(Error::Other(anyhow::anyhow!("empty query")));
     }
+    let typed = query;
+    let (corrected, corrections) = Corrector::new(store).correct(typed)?;
+    let query = &corrected;
     let filter = Filter::build(store, opts, query)?;
     let excluded = excluded_chunks(store, query)?;
     let mut streams = Vec::new();
@@ -750,6 +918,14 @@ pub fn run(store: &Store, query: &Query, opts: &SearchOptions) -> Result<SearchR
     if let Some(expr) = query.fts_loose() {
         streams.push(timed("fts", fts_weight, || {
             fts_stream(store, &expr, &filter, query.lexical.is_some())
+        })?);
+    }
+    // Every unit by its stem: finds `running` in "run" and `policies` in
+    // "policy". A chunk with the literal words also ranks in the literal
+    // streams, so it still outranks one that only shares their stems.
+    if let Some(expr) = query.fts_stem() {
+        streams.push(timed("stem", STEM_WEIGHT, || {
+            stem_stream(store, &expr, query.fts_exclude().as_deref(), &filter)
         })?);
     }
     // Document-level streams attach to the document's best FTS chunk so the
@@ -823,7 +999,9 @@ pub fn run(store: &Store, query: &Query, opts: &SearchOptions) -> Result<SearchR
     hits.truncate(limit);
 
     Ok(SearchResult {
-        query: query.clone(),
+        query: typed.clone(),
+        searched: corrected.clone(),
+        corrections,
         hits,
         timings: streams
             .iter()
@@ -917,6 +1095,50 @@ fn fts_stream(
         .map_err(|e| match_error(e, user_expression))
 }
 
+/// Chunks holding every unit's stems, by `bm25` over the stem table. The
+/// exclusions name literal words, which the stem table does not hold, so
+/// `exclude` is matched against `chunks_fts`, inside the query so it applies
+/// before the candidate limit.
+fn stem_stream(
+    store: &Store,
+    expr: &str,
+    exclude: Option<&str>,
+    filter: &Filter,
+) -> Result<Vec<Candidate>> {
+    let not_excluded = if exclude.is_some() {
+        " AND chunks_stem.rowid NOT IN (SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?)"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT chunks_stem.rowid, c.doc_id, bm25(chunks_stem, {STEM_BM25_WEIGHTS}) AS s
+         FROM chunks_stem
+         JOIN chunks c ON c.id = chunks_stem.rowid
+         JOIN docs d ON d.id = c.doc_id
+         JOIN roots r ON r.id = d.root_id
+         WHERE chunks_stem MATCH ? AND d.active = 1 AND r.present = 1{not_excluded}{}
+         ORDER BY s, chunks_stem.rowid
+         LIMIT {CANDIDATES}",
+        filter.sql
+    );
+    let mut stmt = store.conn().prepare_cached(&sql)?;
+    let params: Vec<&dyn ToSql> = std::iter::once(&expr as &dyn ToSql)
+        .chain(exclude.as_ref().map(|e| e as &dyn ToSql))
+        .chain(filter.params.iter().map(AsRef::as_ref))
+        .collect();
+    let rows = stmt
+        .query_map(params_from_iter(params), |r| {
+            Ok(Candidate {
+                chunk_id: r.get(0)?,
+                doc_id: r.get(1)?,
+                raw: r.get(2)?,
+            })
+        })
+        .map_err(fts_error)?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(fts_error)
+}
+
 /// The title stream is a precision stream: every positive unit (ignoring
 /// words shorter than `PREFIX_MIN_LEN`, which match too much) must appear
 /// in the title as whole words, or as the start of one for a prefix term,
@@ -976,7 +1198,7 @@ fn tags_stream(
     best_chunk: &HashMap<i64, i64>,
     excluded: &HashSet<i64>,
 ) -> Result<Vec<Candidate>> {
-    let words = query.words();
+    let words = query.tag_words();
     if words.is_empty() {
         return Ok(Vec::new());
     }
@@ -1211,7 +1433,11 @@ fn line_matches(query: &Query, line: &str) -> bool {
         return true;
     }
     let runs = alnum_runs(line);
-    query.positive.iter().any(|u| u.in_runs(&runs))
+    let stems: Vec<String> = runs.iter().map(|r| crate::fuzzy::stem(r)).collect();
+    query
+        .positive
+        .iter()
+        .any(|u| u.in_runs_or_stems(&runs, &stems))
 }
 
 /// Keep the best chunk per document; the rest become its siblings. Done
@@ -1378,6 +1604,13 @@ mod tests {
         }
     }
 
+    fn phrase(words: &[&str], quoted: bool) -> Unit {
+        Unit::Phrase {
+            words: words.iter().map(|&w| w.to_owned()).collect(),
+            quoted,
+        }
+    }
+
     #[test]
     fn bare_words_are_prefix_terms_without_stopwords() {
         let q = Query::parse("the lambda cold start of it");
@@ -1434,16 +1667,10 @@ mod tests {
     #[test]
     fn quotes_make_phrases_and_dash_negates() {
         let q = Query::parse(r#""cold start" -timeout -"warm pool""#);
-        assert_eq!(
-            q.positive,
-            vec![Unit::Phrase(vec!["cold".into(), "start".into()])]
-        );
+        assert_eq!(q.positive, vec![phrase(&["cold", "start"], true)]);
         assert_eq!(
             q.negative,
-            vec![
-                term("timeout", true),
-                Unit::Phrase(vec!["warm".into(), "pool".into()])
-            ]
+            vec![term("timeout", true), phrase(&["warm", "pool"], true)]
         );
         assert_eq!(
             q.fts_loose().as_deref(),
@@ -1461,9 +1688,9 @@ mod tests {
         assert_eq!(
             q.positive,
             vec![
-                Unit::Phrase(vec!["dec".into(), "0054".into()]),
-                Unit::Phrase(vec!["src".into(), "lib".into(), "x".into(), "rs".into()]),
-                Unit::Phrase(vec!["col".into(), "thing".into()]),
+                phrase(&["dec", "0054"], false),
+                phrase(&["src", "lib", "x", "rs"], false),
+                phrase(&["col", "thing"], false),
             ]
         );
     }
@@ -1514,7 +1741,7 @@ mod tests {
             q.positive,
             vec![
                 term("lambda", false),
-                Unit::Phrase(vec!["cold".into(), "start".into()]),
+                phrase(&["cold", "start"], true),
                 term("x", false),
                 term("a", false),
                 term("b", false),
@@ -1598,7 +1825,7 @@ mod tests {
         assert!(!log.in_runs(&runs("Catalog of dialogs")));
         // Quoted, so exact.
         assert!(!term("cat", false).in_runs(&runs("Concatenate, category")));
-        let phrase = Unit::Phrase(vec!["cold".into(), "start".into()]);
+        let phrase = phrase(&["cold", "start"], true);
         assert!(phrase.in_runs(&runs("Kvault: cold-start (v0)")));
         assert!(!phrase.in_runs(&runs("start cold")));
         assert!(!phrase.in_runs(&runs("scold starts")));
