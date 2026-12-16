@@ -41,7 +41,7 @@ pub const TOKENIZER_ID: &str = "bytes36";
 /// tags, title rules) or the chunk id derivation changes. Each root records
 /// the version it was parsed with; a mismatch forces every file under it to
 /// be re-parsed on the next run.
-pub const PARSER_VERSION: &str = "3";
+pub const PARSER_VERSION: &str = "4";
 
 #[derive(Debug, Clone, Default)]
 pub struct IndexOptions {

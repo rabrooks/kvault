@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -8,7 +9,7 @@ use kvault::add::AddOptions;
 use kvault::bench::BenchOptions;
 use kvault::brief::BriefOptions;
 use kvault::cli::{
-    Cli, Command, Harness, HookEvent, KindArg, ProjectFromArg, RecallFormat, RootCommand,
+    Cli, Command, DocScope, Harness, HookEvent, KindArg, ProjectFromArg, RecallFormat, RootCommand,
     SearchArgs, SetupArgs, TeamCommand,
 };
 use kvault::config::{Config, ProjectFrom, RootConfig, contract_tilde, expand_tilde};
@@ -20,7 +21,7 @@ use kvault::recall::RecallOptions;
 use kvault::roots::RootKind;
 use kvault::search::{Query, SearchOptions};
 use kvault::store::Store;
-use kvault::{get, hooks, render, roots, setup, update};
+use kvault::{fields, get, hooks, render, roots, setup, update};
 
 /// Write to stdout, ending the process quietly when the reader has gone
 /// away (`kvault status | head`): `print!` would panic on the closed pipe.
@@ -85,20 +86,18 @@ fn run(command: Command) -> kvault::Result<()> {
             run_index(&opts)
         }
         Command::List {
-            root,
-            kind,
-            tag,
-            project,
-            recent,
+            scope,
             limit,
-        } => list_docs(&ListFilter {
-            root,
-            kind,
-            tag,
-            project,
-            recent_days: recent,
-            limit,
-        }),
+            show,
+            json,
+        } => {
+            let filter = ListFilter {
+                limit,
+                ..list_filter(scope)?
+            };
+            list_docs(&filter, &show, json)
+        }
+        Command::Fields { key, scope } => show_fields(key.as_deref(), scope),
         Command::Search(args) => search(&args),
         Command::Get { target, doc } => {
             let store = open_store()?;
@@ -463,6 +462,7 @@ fn search(args: &SearchArgs) -> kvault::Result<()> {
         tags: args.tag.clone(),
         path: args.path.clone(),
         since: args.since.clone(),
+        conditions: fields::parse_all(&args.conditions)?,
         per_chunk: args.per_chunk,
     };
     let started = std::time::Instant::now();
@@ -656,20 +656,64 @@ fn report(since: Option<&str>, json: bool, full: bool) -> kvault::Result<()> {
     Ok(())
 }
 
-fn list_docs(filter: &ListFilter) -> kvault::Result<()> {
+fn list_filter(scope: DocScope) -> kvault::Result<ListFilter> {
+    Ok(ListFilter {
+        conditions: fields::parse_all(&scope.conditions)?,
+        root: scope.root,
+        kind: scope.kind,
+        tag: scope.tag,
+        project: scope.project,
+        recent_days: scope.recent,
+        limit: None,
+    })
+}
+
+fn list_docs(filter: &ListFilter, show: &[String], json: bool) -> kvault::Result<()> {
     let store = open_store()?;
     let docs = list::run(&store, filter)?;
+    if json {
+        for d in &docs {
+            let row = serde_json::json!({
+                "id": d.id,
+                "root_kind": d.root_kind,
+                "project": d.project,
+                "path": d.rel_path,
+                "root": d.root_path,
+                "title": d.title,
+                "kind": d.kind,
+                "updated": d.updated,
+                "chunks": d.chunks,
+                "frontmatter": d.frontmatter,
+            });
+            outln!("{row}");
+        }
+        return Ok(());
+    }
     if docs.is_empty() {
         outln!("no documents (run `kvault index`?)");
         return Ok(());
     }
+    let keys = show
+        .iter()
+        .map(|k| fields::parse_key(k))
+        .collect::<kvault::Result<Vec<_>>>()?;
     for d in &docs {
         let date = d
             .updated
             .as_deref()
             .map_or("-", |u| u.get(..10).unwrap_or(u));
+        let mut extra = String::new();
+        for key in &keys {
+            let values = fields::values_at(&d.frontmatter, key);
+            let value = if values.is_empty() {
+                "-".to_owned()
+            } else {
+                values.join(",")
+            };
+            let _ = write!(extra, "{}={value}  ", fields::format_key(key));
+        }
         outln!(
-            "{:<9} {:<14} {date}  {:<6} {}  {}",
+            "{:<9} {:<14} {date}  {:<6} {}  {extra}{}",
             d.root_kind,
             d.project.as_deref().unwrap_or("-"),
             d.chunks,
@@ -678,6 +722,34 @@ fn list_docs(filter: &ListFilter) -> kvault::Result<()> {
         );
     }
     outln!("{} documents", docs.len());
+    Ok(())
+}
+
+fn show_fields(key: Option<&str>, scope: DocScope) -> kvault::Result<()> {
+    let store = open_store()?;
+    let key = key.map(fields::parse_key).transpose()?;
+    let counts = list::fields(&store, &list_filter(scope)?, key.as_deref())?;
+    if counts.rows.is_empty() {
+        match &key {
+            Some(k) => outln!(
+                "no values of {} in {} documents",
+                fields::format_key(k),
+                counts.docs
+            ),
+            None => outln!("no frontmatter keys in {} documents", counts.docs),
+        }
+        return Ok(());
+    }
+    for (name, n) in &counts.rows {
+        outln!("{n:>6}  {name}");
+    }
+    let what = if key.is_some() { "values" } else { "keys" };
+    outln!(
+        "{} {what}, in {} of {} documents",
+        counts.rows.len(),
+        counts.with_any,
+        counts.docs
+    );
     Ok(())
 }
 

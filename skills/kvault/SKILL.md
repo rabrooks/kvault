@@ -1,7 +1,7 @@
 ---
 name: kvault
 description: Search and save long-term notes and memories across projects. Use before answering "what did we decide", "have I seen this before", or "where is X documented", and to save a durable decision.
-allowed-tools: Bash(kvault recall *), Bash(kvault search *), Bash(kvault get *), Bash(kvault add *), Bash(kvault list *), Bash(kvault index *), Bash(kvault index), Bash(kvault status), Bash(kvault brief *), Bash(kvault team sync *), Bash(kvault team sync), Bash(kvault team share --propose *)
+allowed-tools: Bash(kvault recall *), Bash(kvault search *), Bash(kvault get *), Bash(kvault add *), Bash(kvault list *), Bash(kvault fields *), Bash(kvault fields), Bash(kvault index *), Bash(kvault index), Bash(kvault status), Bash(kvault brief *), Bash(kvault team sync *), Bash(kvault team sync), Bash(kvault team share --propose *)
 ---
 
 # kvault
@@ -102,6 +102,9 @@ key changed in the team store, run `kvault team sync`, read the team version wit
 
 - `kvault index` after bulk edits outside Claude Code; hooks run it otherwise.
 - `kvault list --project <p> --recent 7` to see what changed lately.
+- `kvault fields <key>` lists the values a frontmatter key holds (`kvault fields kind`,
+  `kvault fields for`). Run it before `--where key=value` on `list` or `search`, so you
+  filter on a value that exists rather than a guess.
 - `kvault status` when results look empty.
 - `kvault team sync` when a teammate says they just shared something; sessions
   otherwise sync in the background at start.

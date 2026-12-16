@@ -201,6 +201,27 @@ points to on a line matching the query. Results are one chunk per document with 
 matching chunks listed as siblings. `--explain` prints each hit's per-stream rank and raw
 score, its fused score, and per-stream timings.
 
+### Frontmatter fields
+
+Any frontmatter key can filter `list` and `search`, and `kvault fields` shows which keys and
+values exist, so a team can see its vocabulary before filtering on it:
+
+```
+kvault fields                                 # every key, with how many documents use it
+kvault fields kind                            # each value of `kind`, with counts
+kvault fields for --kind question             # who questions are for: nic 6, Nic 1, karl-pm 2
+kvault list --where for=nic --where 'status!=dropped' --show for,due
+kvault list --where due --json                # one JSON object per document, whole frontmatter
+kvault search loyalty --where kind=answer
+```
+
+`--where key=value` matches a scalar or any element of a list, ignoring case;
+`key!=value` passes documents without the key; a bare `key` means the key is set. Nested
+keys use dots (`metadata.type`). Repeat `--where` to require every condition. `fields`
+counts each value as written, so `nic` and `Nic` show as two rows: that is how two spellings
+of one name get noticed. `fields` takes the same `--kind`, `--project`, `--tag`, `--root`,
+`--recent` and `--where` filters as `list`.
+
 Hits carry an eight-hex-digit id, a prefix of a BLAKE3 over the file path, heading path and
 chunk text, so it is stable until one of those changes and identical boilerplate sections in
 different files still get different ids. `kvault get <id>` prints the chunk with line numbers;
@@ -523,13 +544,14 @@ and share again.
 kvault init [--notes PATH]...                write config, index
 kvault root add <path> [--kind K]            add a directory to the config, index
 kvault index [--full] [--root P] [--prune]   incremental reindex
-kvault search <q> [--project P] [--tag T] [--path G] [--since 30d] [--explain]
+kvault search <q> [--project P] [--tag T] [--where K=V] [--path G] [--since 30d] [--explain]
 kvault recall <q>... --budget N [--project P] search packed to a token budget (agents call this);
                                              2-3 phrasings of one question as separate args
 kvault get <id|path>[:from[:count]]          print a chunk or line window
 kvault brief [--cwd P] [--budget N]          what the SessionStart hook injects
 kvault add --title T [--kind K] [--tags a,b] write a note and index it
-kvault list [--project P] [--recent N]       indexed documents, newest first
+kvault list [--where K=V] [--show K,K] [--json]   indexed documents, newest first
+kvault fields [key] [--kind K] [--where K=V] frontmatter keys, or one key's values, with counts
 kvault status                                version, roots, counts, absent roots, index age
 kvault update-check [--quiet]                ask crates.io now for a newer release
 kvault report [--since 7d] [--json|--full]   what the query log says about a period
