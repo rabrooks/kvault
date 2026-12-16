@@ -103,8 +103,8 @@ key changed in the team store, run `kvault team sync`, read the team version wit
 - `kvault index` after bulk edits outside Claude Code; hooks run it otherwise.
 - `kvault list --project <p> --recent 7` to see what changed lately.
 - `kvault fields <key>` lists the values a frontmatter key holds (`kvault fields kind`,
-  `kvault fields for`). Run it before `--where key=value` on `list` or `search`, so you
-  filter on a value that exists rather than a guess.
+  `kvault fields for`). Run it before `--where key=value` on `list`, `search` or
+  `recall`, so you filter on a value that exists rather than a guess.
 - `kvault status` when results look empty.
 - `kvault team sync` when a teammate says they just shared something; sessions
   otherwise sync in the background at start.

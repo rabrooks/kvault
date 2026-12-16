@@ -31,6 +31,7 @@ fn run_as(fx: &Fixture, q: &str, budget: usize, format: RecallFormat) -> Recall 
             budget,
             project: None,
             format,
+            conditions: Vec::new(),
         },
     )
     .unwrap()

@@ -35,6 +35,7 @@ fn recall_of(fx: &Fixture, phrasings: &[&str], budget: usize, format: RecallForm
             budget,
             project: None,
             format,
+            conditions: Vec::new(),
         },
     )
     .unwrap()

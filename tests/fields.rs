@@ -221,3 +221,41 @@ fn cli_fields_list_and_search() {
         .failure()
         .stderr(predicate::str::contains("bad frontmatter key"));
 }
+
+#[test]
+fn cli_recall_honours_conditions_across_phrasings() {
+    let fx = with_questions();
+    let paths = |args: &[&str]| {
+        let out = cli(&fx)
+            .arg("recall")
+            .args(args)
+            .args(["--format", "json"])
+            .output()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+        v["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["path"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let unfiltered = paths(&["loyalty"]);
+    assert!(
+        unfiltered.iter().any(|p| p.ends_with("q-loyalty.md")),
+        "{unfiltered:?}"
+    );
+    let answers = paths(&["loyalty", "--where", "kind=answer"]);
+    assert!(!answers.is_empty());
+    assert!(
+        answers.iter().all(|p| p.ends_with("a-loyalty.md")),
+        "{answers:?}"
+    );
+    let open = paths(&["loyalty", "menu feed", "--where", "kind=question"]);
+    assert!(open.iter().any(|p| p.ends_with("q-menu.md")), "{open:?}");
+    assert!(
+        !open.iter().any(|p| p.ends_with("a-loyalty.md")),
+        "{open:?}"
+    );
+}

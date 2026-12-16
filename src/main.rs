@@ -109,8 +109,15 @@ fn run(command: Command) -> kvault::Result<()> {
             query,
             budget,
             project,
+            conditions,
             format,
-        } => recall(&query, budget, project.as_deref(), format),
+        } => recall(
+            &query,
+            budget,
+            project.as_deref(),
+            fields::parse_all(&conditions)?,
+            format,
+        ),
         Command::Brief { cwd, budget } => brief(cwd.as_deref(), budget),
         Command::Add {
             title,
@@ -504,6 +511,7 @@ fn recall(
     given: &[String],
     budget: usize,
     project: Option<&str>,
+    conditions: Vec<fields::Condition>,
     format: RecallFormat,
 ) -> kvault::Result<()> {
     let phrasings = kvault::recall::phrasings(given)?;
@@ -517,6 +525,7 @@ fn recall(
             budget,
             project: project.map(str::to_owned),
             format,
+            conditions,
         },
     )?;
     let elapsed = started.elapsed();

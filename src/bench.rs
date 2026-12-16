@@ -446,6 +446,7 @@ fn score_system(
                 budget: RECALL_BUDGET,
                 project: None,
                 format: RecallFormat::Md,
+                conditions: Vec::new(),
             },
         )?;
         result.quiet = packed.weak || (!result.answerable && packed.total == 0);
