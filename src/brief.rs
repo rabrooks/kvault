@@ -3,9 +3,10 @@
 //! Not query-driven. For the project a working directory belongs to it
 //! counts the project's open questions, then lists pinned notes and rules,
 //! recent notes, and notes elsewhere that link to or share tags with the
-//! project, each as one line with a chunk id the agent can `get`. The header is byte-stable across runs except the counts
-//! at its end, so a cached prompt prefix survives; the whole block fits the
-//! token budget and stays under Claude Code's hook output cap.
+//! project, each as one line with a chunk id the agent can `get`. The
+//! header is byte-stable across runs except the counts at its end, so a
+//! cached prompt prefix survives; the whole block fits the token budget and
+//! stays under Claude Code's hook output cap.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;

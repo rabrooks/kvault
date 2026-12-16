@@ -94,3 +94,44 @@ fn the_line_outlasts_every_note_when_the_budget_is_tight() {
     assert!(question_line(&tight).is_some(), "{tight}");
     assert!(!tight.lines().any(|l| l.starts_with("  #")), "{tight}");
 }
+
+#[test]
+fn an_answer_closes_a_same_named_question_only_in_its_project_or_the_one_it_names() {
+    let mut fx = fixture();
+    question(&fx, "proj-a/notes/rate-limits.md", "for: nic\n");
+    question(&fx, "proj-b/notes/rate-limits.md", "for: nic\n");
+    write(
+        &fx.base.join("proj-b/notes/answer.md"),
+        "---\nkind: answer\nanswers: rate-limits.md\n---\n\n100 a minute.\n",
+    );
+    assert!(question_line(&brief_in(&mut fx, "proj-a", 2000)).is_some());
+    assert_eq!(question_line(&brief_in(&mut fx, "proj-b", 2000)), None);
+}
+
+#[test]
+fn a_question_in_a_memory_root_counts() {
+    let mut fx = fixture();
+    write(
+        &fx.base
+            .join("mem/-Users-x-Projects-proj-a/memory/loyalty.md"),
+        "---\nname: loyalty\ndescription: store-level data?\nfor: nic\nmetadata:\n  type: question\n---\n\nStore-level data?\n",
+    );
+    let line = brief_in(&mut fx, "proj-a", 2000);
+    assert!(
+        question_line(&line)
+            .unwrap()
+            .starts_with("Open questions: 1 for nic."),
+        "{line}"
+    );
+}
+
+#[test]
+fn outside_any_project_only_questions_with_no_project_count() {
+    let mut fx = fixture();
+    question(&fx, "proj-a/notes/q.md", "for: nic\n");
+    let elsewhere = fx.base.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let text = brief_in(&mut fx, "elsewhere", 2000);
+    assert!(text.starts_with("# kvault: all projects"), "{text}");
+    assert_eq!(question_line(&text), None);
+}

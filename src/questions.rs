@@ -6,14 +6,15 @@
 //! unless an active answer points at it or its own `status` is `dropped` or
 //! `answered`.
 //!
-//! `answers:` is matched on the file name alone, ignoring folders and a
-//! `.md` suffix. The same question lives at `notes/x.md` on its author's
-//! machine and at `<project>/x.md` in the team store, so the file name is
-//! the one part every copy shares. Two open questions with the same file
-//! name in different folders are both closed by one answer; date-prefixed
-//! names make that rare.
+//! `answers:` is matched on the file name, ignoring a `.md` suffix and
+//! case. The same question lives at `x.md` in its author's notes root and
+//! at `<project>/x.md` in the team store, so the file name is the one part
+//! every copy shares. Since `kvault add` names files after titles, two
+//! projects can each have a `rate-limits.md`; an answer closes a question
+//! only in its own project, or in a project its `answers:` names as a
+//! folder (`proj-a/rate-limits.md`). A question or answer with no project
+//! matches in any.
 
-use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use crate::error::Result;
@@ -28,6 +29,15 @@ const TEAM_GLOBAL: &str = "_global";
 const LINE_GROUPS: usize = 3;
 /// Shown in place of a name when a question has no `for:`.
 const UNASSIGNED: &str = "unassigned";
+/// A document's kind in SQL: `kind:` or `type:` as the indexer read it, else
+/// `metadata.type`, which is where notes in a Claude memory root keep it.
+const KIND_SQL: &str = "kv_fold(COALESCE(d.kind, json_extract(d.frontmatter, '$.metadata.type')))";
+/// A root's project in SQL, `NULL` for the team store's `_global/`.
+const PROJECT_SQL: &str =
+    "CASE WHEN r.kind = :team AND r.project = :global THEN NULL ELSE r.project END";
+
+/// Id, path, frontmatter, project and time written of a question note.
+type QuestionRow = (i64, String, Option<String>, Option<String>, Option<String>);
 
 /// One open question.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,40 +61,58 @@ pub struct OpenQuestion {
 /// # Errors
 /// Returns an error if the index cannot be read.
 pub fn open(store: &Store, project: Option<&str>) -> Result<Vec<OpenQuestion>> {
-    let answered = answered_names(store)?;
+    let answers = answers(store)?;
     let scope = match project {
-        Some(_) => "(r.project = ?1 OR r.project IS NULL OR (r.kind = ?2 AND r.project = ?3))",
-        None => "(?1 IS NULL AND (r.project IS NULL OR (r.kind = ?2 AND r.project = ?3)))",
+        Some(_) => {
+            "(r.project = :project OR r.project IS NULL OR (r.kind = :team AND r.project = :global))"
+        }
+        None => {
+            "(:project IS NULL AND (r.project IS NULL OR (r.kind = :team AND r.project = :global)))"
+        }
     };
     // A team copy's file is as new as the last sync; when it was shared is
     // the closer bound on when it was written.
     let sql = format!(
-        "SELECT d.id, d.rel_path, d.frontmatter,
+        "SELECT d.id, d.rel_path, d.frontmatter, {PROJECT_SQL},
                 MIN(COALESCE(d.created, json_extract(d.frontmatter, '$.shared_at')),
                     COALESCE(json_extract(d.frontmatter, '$.shared_at'), d.created)) AS born
          FROM docs d JOIN roots r ON r.id = d.root_id
          WHERE d.active = 1 AND r.present = 1 AND {scope}
-           AND kv_fold(json_extract(d.frontmatter, '$.kind')) = 'question'
+           AND {KIND_SQL} = 'question'
          ORDER BY born, d.rel_path"
     );
-    let rows: Vec<(i64, String, String, Option<String>)> = store
+    let rows: Vec<QuestionRow> = store
         .conn()
         .prepare(&sql)?
         .query_map(
-            rusqlite::params![project, RootKind::Team.as_str(), TEAM_GLOBAL],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            rusqlite::named_params! {
+                ":project": project,
+                ":team": RootKind::Team.as_str(),
+                ":global": TEAM_GLOBAL,
+            },
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?
         .collect::<std::result::Result<_, _>>()?;
 
     let now = jiff::Timestamp::now();
     let today = jiff::Zoned::now().date();
     let mut out = Vec::new();
-    for (doc_id, rel_path, frontmatter, born) in rows {
-        let fm: serde_json::Value = serde_json::from_str(&frontmatter).unwrap_or_default();
+    for (doc_id, rel_path, frontmatter, own_project, born) in rows {
+        let fm: serde_json::Value = frontmatter
+            .and_then(|f| serde_json::from_str(&f).ok())
+            .unwrap_or_default();
         let closed = fields::values_at(&fm, &["status".to_owned()])
             .iter()
             .any(|s| matches!(fold(s).as_str(), "dropped" | "answered"));
-        if closed || answered.contains(&name_key(&rel_path)) || team::is_local_copy(store, doc_id)?
+        let name = name_key(&rel_path);
+        let own_project = own_project.as_deref().map(fold);
+        // The source, as its author last left it, stands for a team copy of
+        // it, edited since or not.
+        if closed
+            || answers
+                .iter()
+                .any(|a| a.closes(&name, own_project.as_deref()))
+            || team::has_local_source(store, doc_id)?
         {
             continue;
         }
@@ -106,32 +134,69 @@ pub fn open(store: &Store, project: Option<&str>) -> Result<Vec<OpenQuestion>> {
     Ok(out)
 }
 
-/// File names, matched as [`name_key`] folds them, that some active answer
-/// note anywhere in the index points at.
-fn answered_names(store: &Store) -> Result<HashSet<String>> {
-    let rows: Vec<String> = store
-        .conn()
-        .prepare_cached(
-            "SELECT d.frontmatter FROM docs d JOIN roots r ON r.id = d.root_id
-             WHERE d.active = 1 AND r.present = 1
-               AND kv_fold(json_extract(d.frontmatter, '$.kind')) = 'answer'",
-        )?
-        .query_map([], |r| r.get(0))?
-        .collect::<std::result::Result<_, _>>()?;
-    Ok(rows
-        .iter()
-        .filter_map(|fm| serde_json::from_str::<serde_json::Value>(fm).ok())
-        .flat_map(|fm| fields::values_at(&fm, &["answers".to_owned()]))
-        .map(|target| name_key(&target))
-        .filter(|k| !k.is_empty())
-        .collect())
+/// What one `answers:` value of an answer note points at.
+struct Answer {
+    /// The question's file name, as [`name_key`] folds it.
+    name: String,
+    /// Folders in the value, folded: one may name the question's project.
+    folders: Vec<String>,
+    /// The answer note's own project, folded.
+    project: Option<String>,
 }
 
-/// `chick-fil-a/2026-12-12-Loyalty.md` → `2026-12-12-loyalty`.
+impl Answer {
+    fn closes(&self, name: &str, project: Option<&str>) -> bool {
+        self.name == name
+            && match (project, &self.project) {
+                (None, _) | (_, None) => true,
+                (Some(q), Some(a)) => q == a || self.folders.iter().any(|f| f == q),
+            }
+    }
+}
+
+/// Every `answers:` value of every active answer note in the index.
+fn answers(store: &Store) -> Result<Vec<Answer>> {
+    let sql = format!(
+        "SELECT d.frontmatter, {PROJECT_SQL} FROM docs d JOIN roots r ON r.id = d.root_id
+         WHERE d.active = 1 AND r.present = 1 AND {KIND_SQL} = 'answer'"
+    );
+    let rows: Vec<(String, Option<String>)> = store
+        .conn()
+        .prepare_cached(&sql)?
+        .query_map(
+            rusqlite::named_params! {
+                ":team": RootKind::Team.as_str(),
+                ":global": TEAM_GLOBAL,
+            },
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?
+        .collect::<std::result::Result<_, _>>()?;
+    let mut out = Vec::new();
+    for (frontmatter, project) in rows {
+        let Ok(fm) = serde_json::from_str::<serde_json::Value>(&frontmatter) else {
+            continue;
+        };
+        for target in fields::values_at(&fm, &["answers".to_owned()]) {
+            let name = name_key(&target);
+            if name.is_empty() {
+                continue;
+            }
+            let mut folders: Vec<String> = target.split(['/', '\\']).map(fold).collect();
+            folders.pop();
+            out.push(Answer {
+                name,
+                folders,
+                project: project.as_deref().map(fold),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// `acme/2026-12-12-Loyalty.MD` → `2026-12-12-loyalty`.
 fn name_key(path: &str) -> String {
-    let name = path.trim().rsplit(['/', '\\']).next().unwrap_or_default();
-    let name = name.strip_suffix(".md").unwrap_or(name);
-    fold(name)
+    let name = fold(path.rsplit(['/', '\\']).next().unwrap_or_default());
+    name.strip_suffix(".md").unwrap_or(&name).to_owned()
 }
 
 /// `Open questions: 4 for nic (oldest 41 days, 1 overdue), 1 for karl-pm, +2 more`,
@@ -160,8 +225,14 @@ pub fn brief_line(questions: &[OpenQuestion]) -> Option<String> {
         } else {
             q.for_.iter().map(String::as_str).collect()
         };
+        let mut keys: Vec<String> = Vec::new();
         for name in names {
             let key = fold(name);
+            // `for: [nic, Nic]` is one question for nic.
+            if keys.contains(&key) {
+                continue;
+            }
+            keys.push(key.clone());
             let i = groups.iter().position(|g| g.key == key).unwrap_or_else(|| {
                 groups.push(Group {
                     key,
@@ -228,7 +299,7 @@ mod tests {
 
     #[test]
     fn name_key_ignores_folders_suffix_and_case() {
-        assert_eq!(name_key("cfa/2026-12-12-Loyalty.md"), "2026-12-12-loyalty");
+        assert_eq!(name_key("acme/2026-12-12-Loyalty.MD"), "2026-12-12-loyalty");
         assert_eq!(name_key(" 2026-12-12-loyalty "), "2026-12-12-loyalty");
         assert_eq!(name_key("notes\\x.md"), "x");
     }
@@ -252,6 +323,12 @@ mod tests {
             "Open questions: 2 for Nic (oldest 41 days, 1 overdue), 1 for karl-pm (oldest 50 days), \
              1 unassigned. List: `kvault list --where kind=question --show for,due`"
         );
+    }
+
+    #[test]
+    fn one_name_twice_in_one_question_counts_once() {
+        let line = brief_line(&[q(&["nic", "Nic"], 0, false)]).unwrap();
+        assert!(line.starts_with("Open questions: 1 for nic."), "{line}");
     }
 
     #[test]

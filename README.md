@@ -322,7 +322,7 @@ keeps them as notes, by convention:
 
 | Field | On | Meaning |
 |---|---|---|
-| `kind: question` | question | the note is an open question |
+| `kind: question` | question | the note is an open question (`metadata.type` in a Claude memory root) |
 | `for` | both | who can answer it: a person, team or client; one name or a list |
 | `due` | question | optional date; past it, the question counts as overdue |
 | `status: dropped` | question | the author withdrew it (`status: answered` also closes it) |
@@ -335,9 +335,11 @@ would have every second share refused.
 
 **An answer is its own note**, never an edit of the question. kvault does not rewrite a
 person's notes, and the question may be a teammate's. A question is open until an answer
-points at it or its author sets `status`. `answers:` is matched on the file name alone,
-ignoring folders, `.md` and case, so the question's path as `kvault list` prints it, its
-team store key, and its bare file name all work. Quote the question in the answer, so a
+points at it or its author sets `status`. `answers:` is matched on the file name, ignoring
+`.md` and case, so the question's path as `kvault list` prints it, its team store key, and its
+bare file name all work. Since `kvault add` names files after titles, two projects can each
+have a `rate-limits.md`: an answer closes a question in its own project, or in the project
+its `answers:` names as a folder (`proj-a/rate-limits.md`). Quote the question in the answer, so a
 search hit on the answer stands on its own. Several answers to one question are fine.
 
 ```
@@ -365,11 +367,11 @@ Open questions: 4 for nic (oldest 41 days, 1 overdue), 1 for karl-pm. List: `kva
 ```
 
 Names are grouped ignoring case; the three largest groups are named and the rest summed. A
-team copy of your own question counts once. With none open, the line is left out; when the
-budget is tight it is the last line cut. That `list` also shows answered questions;
-`kvault fields for` shows spelling variants (`nic`, `Nic`) to clean up. No reminders are
-sent: that would need a daemon. For pings, run `kvault list --where kind=question --json`
-from cron.
+team copy of your own question counts once, as your note says, even after you edit it. With
+none open, the line is left out; when the budget is tight it is the last line cut. That
+`list` also shows answered questions; `kvault fields for` shows spelling variants (`nic`,
+`Nic`) to clean up. No reminders are sent: that would need a daemon. For pings, run
+`kvault list --where kind=question --json` from cron.
 
 If a team needs neither searchable answers nor agents raising questions, a shared doc is
 the simpler tool.

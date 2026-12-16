@@ -46,6 +46,7 @@ pub struct AddOptions {
 const OWN_KEYS: &[&str] = &[
     "title",
     "kind",
+    "type",
     "project",
     "tags",
     "created",
@@ -534,7 +535,14 @@ mod tests {
 
     #[test]
     fn fields_refuse_bad_pairs_and_own_keys() {
-        for bad in ["for", "=nic", "for=", "title=x", "created=2026-01-01"] {
+        for bad in [
+            "for",
+            "=nic",
+            "for=",
+            "title=x",
+            "type=x",
+            "created=2026-01-01",
+        ] {
             assert!(parse_fields(&[bad.to_owned()]).is_err(), "{bad}");
         }
     }
