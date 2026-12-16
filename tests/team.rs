@@ -367,7 +367,14 @@ fn a_teammates_question_shows_once_until_a_shared_answer_closes_it() {
             .unwrap();
         String::from_utf8(out.stdout).unwrap()
     };
-    // Ann's own note and her team copy are one question.
+    // Ann's own note and her team copy are one question, even once she
+    // edits hers without sharing it again.
+    assert!(brief(&ann).contains("Open questions: 1 for nic."));
+    write(
+        &ann.fx.base.join("proj-a/notes/2026-12-12-loyalty.md"),
+        "---\nkind: question\nfor: nic\n---\n\nStore-level redemptions? Or chain totals?\n",
+    );
+    ann.kvault().args(["index", "-q"]).assert().success();
     assert!(brief(&ann).contains("Open questions: 1 for nic."));
     assert!(brief(&bob).contains("Open questions: 1 for nic."));
 

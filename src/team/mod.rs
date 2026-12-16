@@ -544,6 +544,32 @@ pub fn unshare(
 /// # Errors
 /// Returns an error if the index cannot be read.
 pub fn is_local_copy(db: &Store, doc_id: i64) -> Result<bool> {
+    let Some((copy, sources)) = local_sources(db, doc_id)? else {
+        return Ok(false);
+    };
+    let Ok(copy) = std::fs::read_to_string(copy) else {
+        return Ok(false);
+    };
+    let copy_body = body(&copy);
+    Ok(sources
+        .iter()
+        .any(|p| std::fs::read_to_string(p).is_ok_and(|text| body(&text) == copy_body)))
+}
+
+/// Whether the document is a team copy whose source note this machine
+/// indexes, edited since or not: for callers that count notes, where the
+/// source, as its author last left it, stands for both.
+///
+/// # Errors
+/// Returns an error if the index cannot be read.
+pub fn has_local_source(db: &Store, doc_id: i64) -> Result<bool> {
+    Ok(local_sources(db, doc_id)?.is_some())
+}
+
+/// For a team copy: its file, and the files of the non-team documents its
+/// stamped `source_project` and `source_path` name. `None` for a document
+/// that is not a team copy or whose source is not indexed here.
+fn local_sources(db: &Store, doc_id: i64) -> Result<Option<(PathBuf, Vec<PathBuf>)>> {
     let row = db
         .conn()
         .prepare_cached(
@@ -563,11 +589,11 @@ pub fn is_local_copy(db: &Store, doc_id: i64) -> Result<bool> {
         });
     let (root, rel, project, source_path) = match row {
         Ok(row) => row,
-        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(false),
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
     let Some(source_path) = source_path else {
-        return Ok(false);
+        return Ok(None);
     };
     // Stamped empty when the source had no project.
     let project = project.filter(|p| !p.is_empty());
@@ -583,16 +609,7 @@ pub fn is_local_copy(db: &Store, doc_id: i64) -> Result<bool> {
             |r| Ok(Path::new(&r.get::<_, String>(0)?).join(r.get::<_, String>(1)?)),
         )?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    if sources.is_empty() {
-        return Ok(false);
-    }
-    let Ok(copy) = std::fs::read_to_string(Path::new(&root).join(rel)) else {
-        return Ok(false);
-    };
-    let copy_body = body(&copy);
-    Ok(sources
-        .iter()
-        .any(|p| std::fs::read_to_string(p).is_ok_and(|text| body(&text) == copy_body)))
+    Ok((!sources.is_empty()).then(|| (Path::new(&root).join(rel), sources)))
 }
 
 fn body(text: &str) -> &str {
