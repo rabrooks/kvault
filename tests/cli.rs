@@ -277,12 +277,33 @@ fn root_add_needs_a_config() {
 #[test]
 fn plugin_manifest_version_matches_the_crate() {
     // The hooks compare the two: a release that bumps one must bump both.
+    // Between releases the crate carries a pre-release version (`0.5.1-dev`)
+    // while the plugin stays at the last release, because the marketplace
+    // serves the plugin from the default branch: a plugin newer than the
+    // released binary would tell every user to upgrade to a release that
+    // does not exist yet.
+    use kvault::update::Version;
     let text = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".claude-plugin/plugin.json"),
     )
     .unwrap();
     let manifest: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
+    let plugin_text = manifest["version"].as_str().unwrap();
+    let crate_text = env!("CARGO_PKG_VERSION");
+    let plugin = Version::parse(plugin_text).unwrap();
+    let krate = Version::parse(crate_text).unwrap();
+    if krate.is_prerelease() {
+        assert!(
+            !plugin.is_prerelease(),
+            "plugin {plugin} should be the last release"
+        );
+        assert!(
+            plugin < krate,
+            "plugin {plugin} is not older than crate {krate}"
+        );
+    } else {
+        assert_eq!(plugin_text, crate_text);
+    }
 }
 
 #[test]
