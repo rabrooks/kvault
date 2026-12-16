@@ -8,6 +8,7 @@
 //! use that loader's `name`/`description`/`metadata.type` frontmatter and get
 //! a pointer line in `MEMORY.md`.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -37,6 +38,53 @@ pub struct AddOptions {
     pub root: Option<PathBuf>,
     pub expected_hash: Option<String>,
     pub cwd: PathBuf,
+    /// More frontmatter, from [`parse_fields`].
+    pub fields: BTreeMap<String, serde_json::Value>,
+}
+
+/// Keys `add` writes itself, in either note format.
+const OWN_KEYS: &[&str] = &[
+    "title",
+    "kind",
+    "project",
+    "tags",
+    "created",
+    "updated",
+    "name",
+    "description",
+    "metadata",
+];
+
+/// `--field key=value` pairs as frontmatter: a key given once holds its
+/// value, a key given several times holds the list of them
+/// (`for=nic --field for=karl` → `for: [nic, karl]`).
+///
+/// # Errors
+/// Returns an error for a pair without `=`, an empty key or value, or a key
+/// `add` sets from its own options.
+pub fn parse_fields(pairs: &[String]) -> Result<BTreeMap<String, serde_json::Value>> {
+    let mut out: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    for pair in pairs {
+        let (key, value) = pair
+            .split_once('=')
+            .map(|(k, v)| (k.trim(), v.trim()))
+            .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+            .ok_or_else(|| other(format!("--field {pair:?}: expected key=value")))?;
+        if OWN_KEYS.contains(&key) {
+            return Err(other(format!(
+                "--field {key}: set by add itself; use its own option instead"
+            )));
+        }
+        let value = serde_json::Value::String(value.to_owned());
+        match out.get_mut(key) {
+            None => {
+                out.insert(key.to_owned(), value);
+            }
+            Some(serde_json::Value::Array(items)) => items.push(value),
+            Some(first) => *first = serde_json::Value::Array(vec![first.take(), value]),
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -291,6 +339,8 @@ struct NoteFrontmatter<'a> {
     project: Option<&'a str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tags: Vec<&'a str>,
+    #[serde(flatten)]
+    fields: &'a BTreeMap<String, serde_json::Value>,
     created: &'a str,
     updated: &'a str,
 }
@@ -307,6 +357,7 @@ fn note(
         kind: opts.kind.as_deref(),
         project,
         tags: opts.tags.iter().map(String::as_str).collect(),
+        fields: &opts.fields,
         created,
         updated,
     };
@@ -322,6 +373,8 @@ struct MemoryFrontmatter<'a> {
     title: &'a str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tags: Vec<&'a str>,
+    #[serde(flatten)]
+    fields: &'a BTreeMap<String, serde_json::Value>,
     metadata: MemoryMetadata<'a>,
 }
 
@@ -339,6 +392,7 @@ fn memory_note(opts: &AddOptions, slug: &str, body: &str) -> String {
         description: description(body),
         title: &opts.title,
         tags: opts.tags.iter().map(String::as_str).collect(),
+        fields: &opts.fields,
         metadata: MemoryMetadata {
             kind: opts.kind.as_deref().unwrap_or("project"),
         },
@@ -450,6 +504,38 @@ mod tests {
             root: None,
             expected_hash: None,
             cwd: PathBuf::new(),
+            fields: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn fields_become_frontmatter_and_repeats_a_list() {
+        let fields = parse_fields(&[
+            "for=nic".to_owned(),
+            "due = 2026-12-20".to_owned(),
+            "for=karl".to_owned(),
+        ])
+        .unwrap();
+        let out = note(
+            &AddOptions {
+                fields,
+                ..opts("Loyalty API", Some("question"), &[])
+            },
+            None,
+            "2026-12-16",
+            "2026-12-16",
+            "Store level?",
+        );
+        let (fm, _) = markdown::split_frontmatter(&out);
+        assert_eq!(fm.extra["for"], serde_json::json!(["nic", "karl"]));
+        assert_eq!(fm.extra["due"], serde_json::json!("2026-12-20"));
+        assert_eq!(fm.created.as_deref(), Some("2026-12-16"));
+    }
+
+    #[test]
+    fn fields_refuse_bad_pairs_and_own_keys() {
+        for bad in ["for", "=nic", "for=", "title=x", "created=2026-01-01"] {
+            assert!(parse_fields(&[bad.to_owned()]).is_err(), "{bad}");
         }
     }
 

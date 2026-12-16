@@ -117,7 +117,7 @@ pub fn parse_all(conditions: &[String]) -> Result<Vec<Condition>> {
 
 /// How values compare: trimmed, Unicode lower case. `SQLite`'s own `lower`
 /// folds ASCII only, so `É` would not match `é`.
-fn fold(s: &str) -> String {
+pub(crate) fn fold(s: &str) -> String {
     s.trim().to_lowercase()
 }
 

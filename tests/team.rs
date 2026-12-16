@@ -339,3 +339,57 @@ fn a_field_only_the_team_copy_has_still_finds_it() {
         .success()
         .stdout(predicate::str::contains("arch.md"));
 }
+
+#[test]
+fn a_teammates_question_shows_once_until_a_shared_answer_closes_it() {
+    let shared = tempfile::tempdir().unwrap();
+    let ann = person(shared.path());
+    let bob = person(shared.path());
+    write(
+        &ann.fx.base.join("proj-a/notes/2026-12-12-loyalty.md"),
+        "---\nkind: question\nfor: nic\n---\n\nStore-level redemptions?\n",
+    );
+    ann.kvault().args(["index", "-q"]).assert().success();
+    ann.kvault()
+        .args([
+            "team",
+            "share",
+            &ann.note("proj-a/notes/2026-12-12-loyalty.md"),
+        ])
+        .assert()
+        .success();
+    bob.kvault().args(["team", "sync", "-q"]).assert().success();
+    let brief = |p: &Person| {
+        let out = p
+            .kvault()
+            .args(["brief", "--cwd", p.note("proj-a").as_str()])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // Ann's own note and her team copy are one question.
+    assert!(brief(&ann).contains("Open questions: 1 for nic."));
+    assert!(brief(&bob).contains("Open questions: 1 for nic."));
+
+    write(
+        &bob.fx
+            .base
+            .join("proj-a/notes/2026-12-16-loyalty-answer.md"),
+        "---\nkind: answer\nanswers: proj-a/2026-12-12-loyalty.md\n---\n\nStore-level, nightly.\n",
+    );
+    bob.kvault().args(["index", "-q"]).assert().success();
+    bob.kvault()
+        .args([
+            "team",
+            "share",
+            &bob.note("proj-a/notes/2026-12-16-loyalty-answer.md"),
+        ])
+        .assert()
+        .success();
+    ann.kvault().args(["team", "sync", "-q"]).assert().success();
+    for p in [&ann, &bob] {
+        let text = brief(p);
+        assert!(text.starts_with("# kvault: proj-a "), "{text}");
+        assert!(!text.contains("Open questions"), "{text}");
+    }
+}

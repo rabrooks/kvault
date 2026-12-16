@@ -22,6 +22,7 @@
 //! | [`pack`] | token-budget packer: tiers, measure-and-drop, text trimming |
 //! | [`recall`] | `search` packed into a budget, what agents call |
 //! | [`brief`] | session-start context block for a working directory |
+//! | [`questions`] | open `kind: question` notes and the answers that close them |
 //! | [`add`] | write a note into a root and index it |
 //! | [`capture`] | session-note writer used by Stop/`PreCompact` hooks |
 //! | [`hooks`] | agent hook entry points |
@@ -50,6 +51,7 @@ pub mod markdown;
 pub mod pack;
 pub mod prompt;
 pub mod querylog;
+pub mod questions;
 pub mod recall;
 pub mod render;
 pub mod report;
