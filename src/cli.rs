@@ -94,20 +94,29 @@ pub enum Command {
     },
     /// List indexed documents, newest first
     List {
-        #[arg(long)]
-        root: Option<String>,
-        /// Root kind (memory, notes, reference) or frontmatter kind
-        #[arg(long)]
-        kind: Option<String>,
-        #[arg(long)]
-        tag: Option<String>,
-        #[arg(long)]
-        project: Option<String>,
-        /// Only documents updated in the last N days
-        #[arg(long)]
-        recent: Option<u32>,
+        #[command(flatten)]
+        scope: DocScope,
         #[arg(long, short = 'n')]
         limit: Option<usize>,
+        /// Frontmatter keys to add as columns, e.g. `--show for,due`
+        #[arg(
+            long,
+            value_delimiter = ',',
+            value_name = "KEYS",
+            conflicts_with = "json"
+        )]
+        show: Vec<String>,
+        /// One `JSON` object per document, with its whole frontmatter
+        #[arg(long)]
+        json: bool,
+    },
+    /// Which frontmatter keys documents use, or, given a key, which values
+    /// it holds, each with how many documents
+    Fields {
+        /// A key such as `kind`, `for` or `metadata.type`; omit to list keys
+        key: Option<String>,
+        #[command(flatten)]
+        scope: DocScope,
     },
     /// Share notes with your team through the team store
     Team {
@@ -245,6 +254,27 @@ pub enum ProjectFromArg {
     None,
 }
 
+/// Which documents `list` and `fields` look at.
+#[derive(Debug, Clone, Default, Args)]
+pub struct DocScope {
+    #[arg(long)]
+    pub root: Option<String>,
+    /// Root kind (memory, notes, reference) or frontmatter kind
+    #[arg(long)]
+    pub kind: Option<String>,
+    #[arg(long)]
+    pub tag: Option<String>,
+    #[arg(long)]
+    pub project: Option<String>,
+    /// Only documents updated in the last N days
+    #[arg(long)]
+    pub recent: Option<u32>,
+    /// A frontmatter condition: `key=value`, `key!=value`, or `key` (set).
+    /// Values match any list element, ignoring case. Repeat to require all
+    #[arg(long = "where", value_name = "KEY[=VALUE]")]
+    pub conditions: Vec<String>,
+}
+
 #[derive(Debug, Args)]
 pub struct SearchArgs {
     pub query: String,
@@ -260,6 +290,10 @@ pub struct SearchArgs {
     pub tag: Vec<String>,
     #[arg(long)]
     pub path: Option<String>,
+    /// A frontmatter condition: `key=value`, `key!=value`, or `key` (set).
+    /// Values match any list element, ignoring case. Repeat to require all
+    #[arg(long = "where", value_name = "KEY[=VALUE]")]
+    pub conditions: Vec<String>,
     /// e.g. `30d`, `2026-10-01`
     #[arg(long)]
     pub since: Option<String>,

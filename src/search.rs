@@ -109,6 +109,8 @@ pub struct SearchOptions {
     pub path: Option<String>,
     /// `30d`, `2w`, `12h`, or a date.
     pub since: Option<String>,
+    /// Frontmatter conditions, all of which must hold.
+    pub conditions: Vec<crate::fields::Condition>,
     /// Return every matching chunk instead of the best chunk per document.
     pub per_chunk: bool,
 }
@@ -856,6 +858,9 @@ impl Filter {
             sql.push_str(" AND d.updated >= ?");
             params.push(Box::new(cutoff));
         }
+        for condition in &opts.conditions {
+            condition.push_sql(&mut sql, &mut params);
+        }
         Ok(Self { sql, params })
     }
 }
@@ -900,6 +905,29 @@ struct Stream {
     weight: f64,
     ranked: Vec<Candidate>,
     elapsed: Duration,
+}
+
+/// A team copy of a note also indexed here from its source goes before
+/// the cut, so it does not take one of the top `limit` places. With a root,
+/// kind, path or frontmatter filter the source may be filtered out (the copy
+/// carries fields the source lacks, such as `author`), and the copy is all
+/// the user would see of it.
+fn drop_team_copies(store: &Store, opts: &SearchOptions, fused: &mut Vec<Fused>) -> Result<()> {
+    if opts.root.is_none()
+        && opts.kind.is_none()
+        && opts.path.is_none()
+        && opts.conditions.is_empty()
+    {
+        let mut copies = HashSet::new();
+        let mut checked = HashSet::new();
+        for f in fused.iter() {
+            if checked.insert(f.doc_id) && crate::team::is_local_copy(store, f.doc_id)? {
+                copies.insert(f.doc_id);
+            }
+        }
+        fused.retain(|f| !copies.contains(&f.doc_id));
+    }
+    Ok(())
 }
 
 /// Run a search.
@@ -980,20 +1008,7 @@ pub fn run(store: &Store, query: &Query, opts: &SearchOptions) -> Result<SearchR
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.chunk_id.cmp(&b.chunk_id))
     });
-    // A team copy of a note also indexed here from its source goes before
-    // the cut, so it does not take one of the top `limit` places. With a
-    // root, kind or path filter the source may be filtered out, and the copy
-    // is all the user would see of it.
-    if opts.root.is_none() && opts.kind.is_none() && opts.path.is_none() {
-        let mut copies = HashSet::new();
-        let mut checked = HashSet::new();
-        for f in &fused {
-            if checked.insert(f.doc_id) && crate::team::is_local_copy(store, f.doc_id)? {
-                copies.insert(f.doc_id);
-            }
-        }
-        fused.retain(|f| !copies.contains(&f.doc_id));
-    }
+    drop_team_copies(store, opts, &mut fused)?;
     let limit = opts.limit.max(1);
     if !opts.per_chunk {
         fused = collapse(fused);

@@ -220,6 +220,7 @@ impl Store {
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
+        crate::fields::register_sql_functions(&self.conn)?;
         self.migrate()
     }
 

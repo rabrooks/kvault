@@ -3,6 +3,7 @@
 use rusqlite::{ToSql, params_from_iter};
 
 use crate::error::Result;
+use crate::fields::{self, Condition, Counts};
 use crate::store::Store;
 
 #[derive(Debug, Clone, Default)]
@@ -13,6 +14,8 @@ pub struct ListFilter {
     pub project: Option<String>,
     /// Only documents updated within the last N days.
     pub recent_days: Option<u32>,
+    /// Frontmatter conditions, all of which must hold.
+    pub conditions: Vec<Condition>,
     pub limit: Option<usize>,
 }
 
@@ -27,6 +30,8 @@ pub struct DocSummary {
     pub kind: Option<String>,
     pub updated: Option<String>,
     pub chunks: i64,
+    /// The frontmatter as indexed; `Null` for a document without one.
+    pub frontmatter: serde_json::Value,
 }
 
 /// List active documents, newest first.
@@ -36,7 +41,7 @@ pub struct DocSummary {
 pub fn run(store: &Store, filter: &ListFilter) -> Result<Vec<DocSummary>> {
     let mut sql = String::from(
         "SELECT d.id, r.kind, r.path, r.project, d.rel_path, d.title, d.kind, d.updated,
-                (SELECT COUNT(*) FROM chunks c WHERE c.doc_id = d.id)
+                (SELECT COUNT(*) FROM chunks c WHERE c.doc_id = d.id), d.frontmatter
          FROM docs d JOIN roots r ON r.id = d.root_id
          WHERE d.active = 1 AND r.present = 1",
     );
@@ -69,6 +74,9 @@ pub fn run(store: &Store, filter: &ListFilter) -> Result<Vec<DocSummary>> {
         sql.push_str(" AND d.updated >= ?");
         args.push(Box::new(cutoff));
     }
+    for condition in &filter.conditions {
+        condition.push_sql(&mut sql, &mut args);
+    }
     sql.push_str(" ORDER BY d.updated DESC, d.rel_path");
     if let Some(limit) = filter.limit {
         sql.push_str(" LIMIT ?");
@@ -87,7 +95,26 @@ pub fn run(store: &Store, filter: &ListFilter) -> Result<Vec<DocSummary>> {
             kind: r.get(6)?,
             updated: r.get(7)?,
             chunks: r.get(8)?,
+            frontmatter: r
+                .get::<_, Option<String>>(9)?
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default(),
         })
     })?;
     Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+/// How many of the documents `filter` selects use each frontmatter key, or,
+/// given `key`, hold each of its values. `filter.limit` is ignored: the
+/// counts are over every matching document.
+///
+/// # Errors
+/// Returns an error if the query fails.
+pub fn fields(store: &Store, filter: &ListFilter, key: Option<&[String]>) -> Result<Counts> {
+    let all = ListFilter {
+        limit: None,
+        ..filter.clone()
+    };
+    let docs = run(store, &all)?;
+    Ok(fields::count(docs.iter().map(|d| &d.frontmatter), key))
 }

@@ -17,7 +17,9 @@ pub const TARGET_CHUNK_TOKENS: usize = 900;
 pub const MIN_CHUNK_TOKENS: usize = 40;
 
 /// Parsed `YAML` frontmatter. Well-known keys are lifted into fields; every
-/// other key is kept as `JSON` in `extra` so it stays filterable.
+/// other key, and every well-known key read under another name or
+/// normalised (`type`, the dates, `pinned`), is kept as written in `extra`
+/// so it stays filterable under the name its author used.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Frontmatter {
     pub title: Option<String>,
@@ -214,11 +216,24 @@ fn parse_yaml(yaml: &str) -> Option<Frontmatter> {
         match k.as_str() {
             "title" => fm.title = scalar_string(&v),
             "description" => fm.description = scalar_string(&v),
-            "kind" | "type" => fm.kind = scalar_string(&v),
+            "kind" => fm.kind = scalar_string(&v),
             "tags" => fm.tags = string_list(&v),
-            "created" | "date" => fm.created = scalar_string(&v),
-            "updated" | "modified" => fm.updated = scalar_string(&v),
-            "pinned" => fm.pinned = v.as_bool().unwrap_or(false),
+            "type" => {
+                fm.kind = scalar_string(&v);
+                fm.extra.insert(k, v);
+            }
+            "created" | "date" => {
+                fm.created = scalar_string(&v);
+                fm.extra.insert(k, v);
+            }
+            "updated" | "modified" => {
+                fm.updated = scalar_string(&v);
+                fm.extra.insert(k, v);
+            }
+            "pinned" => {
+                fm.pinned = v.as_bool().unwrap_or(false);
+                fm.extra.insert(k, v);
+            }
             _ => {
                 fm.extra.insert(k, v);
             }

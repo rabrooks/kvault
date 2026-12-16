@@ -320,3 +320,22 @@ fn the_sharer_sees_one_hit_until_the_source_changes() {
     kinds.sort();
     assert_eq!(kinds, vec!["notes", "team"]);
 }
+
+#[test]
+fn a_field_only_the_team_copy_has_still_finds_it() {
+    // The copy is stamped with `author`; the source is not. Filtering on
+    // `author` drops the source, and the copy must then survive as the one
+    // match rather than be dropped as its duplicate.
+    let shared = tempfile::tempdir().unwrap();
+    let ann = person(shared.path());
+    ann.kvault()
+        .args(["team", "share", &ann.note("proj-a/notes/sub/arch.md")])
+        .assert()
+        .success();
+    ann.kvault()
+        .args(["search", "sqlite single writer WAL", "--where", "author"])
+        .args(["--format", "paths"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("arch.md"));
+}
