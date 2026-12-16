@@ -107,6 +107,8 @@ pub struct RecallOptions {
     pub budget: usize,
     pub project: Option<String>,
     pub format: RecallFormat,
+    /// Frontmatter conditions, all of which must hold.
+    pub conditions: Vec<crate::fields::Condition>,
 }
 
 /// One hit as packed.
@@ -292,6 +294,7 @@ pub fn run_phrasings(store: &Store, queries: &[Query], opts: &RecallOptions) -> 
         &SearchOptions {
             limit: COUNT_LIMIT,
             project: opts.project.clone(),
+            conditions: opts.conditions.clone(),
             ..SearchOptions::default()
         },
     )?;

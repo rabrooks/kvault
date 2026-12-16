@@ -933,6 +933,7 @@ fn a_non_utf8_file_can_be_read_back() {
             budget: 1500,
             project: None,
             format: kvault::cli::RecallFormat::Md,
+            conditions: Vec::new(),
         },
     )
     .unwrap();

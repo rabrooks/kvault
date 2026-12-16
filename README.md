@@ -203,7 +203,7 @@ score, its fused score, and per-stream timings.
 
 ### Frontmatter fields
 
-Any frontmatter key can filter `list` and `search`, and `kvault fields` shows which keys and
+Any frontmatter key can filter `list`, `search` and `recall`, and `kvault fields` shows which keys and
 values exist, so a team can see its vocabulary before filtering on it:
 
 ```
@@ -213,6 +213,7 @@ kvault fields for --kind question             # who questions are for: nic 6, Ni
 kvault list --where for=nic --where 'status!=dropped' --show for,due
 kvault list --where due --json                # one JSON object per document, whole frontmatter
 kvault search loyalty --where kind=answer
+kvault recall "loyalty api" "store redemptions" --where kind=answer --budget 800
 ```
 
 `--where key=value` matches a scalar or any element of a list, ignoring case;
@@ -545,7 +546,7 @@ kvault init [--notes PATH]...                write config, index
 kvault root add <path> [--kind K]            add a directory to the config, index
 kvault index [--full] [--root P] [--prune]   incremental reindex
 kvault search <q> [--project P] [--tag T] [--where K=V] [--path G] [--since 30d] [--explain]
-kvault recall <q>... --budget N [--project P] search packed to a token budget (agents call this);
+kvault recall <q>... --budget N [--project P] [--where K=V]   search packed to a token budget (agents call this);
                                              2-3 phrasings of one question as separate args
 kvault get <id|path>[:from[:count]]          print a chunk or line window
 kvault brief [--cwd P] [--budget N]          what the SessionStart hook injects

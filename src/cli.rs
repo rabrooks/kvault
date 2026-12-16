@@ -56,6 +56,10 @@ pub enum Command {
         budget: usize,
         #[arg(long)]
         project: Option<String>,
+        /// A frontmatter condition: `key=value`, `key!=value`, or `key` (set).
+        /// Values match any list element, ignoring case. Repeat to require all
+        #[arg(long = "where", value_name = "KEY[=VALUE]")]
+        conditions: Vec<String>,
         #[arg(long, value_enum, default_value_t = RecallFormat::Md)]
         format: RecallFormat,
     },
