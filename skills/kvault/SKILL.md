@@ -72,6 +72,38 @@ one line of claim then detail. Session notes (`kind: session`) are written
 automatically on every stop; promote anything durable out of them with `add`, do
 not edit them.
 
+## Questions only a person can answer
+
+When the work is blocked on something only a person can settle (a client's requirement,
+a PM's call, a vendor's limit), check first whether it was already asked:
+
+```
+kvault recall "<the question>" "<its technical term>" --where kind=answer
+kvault list --where kind=question --show for,due
+```
+
+If an answer exists, use it and cite it. If the question is already open, tell the user
+it is waiting on that person; do not raise it again. Otherwise propose a question note:
+show the user the title, who it is `for`, and the text, and write it only after they say
+yes. Run `kvault fields for --kind question` first and reuse a name already there rather
+than a new spelling of it.
+
+```
+printf '%s\n' "<the question, one line>" "" "Context: <what it decides, links>" \
+  | kvault add --title "<the question, short>" --kind question --field for=<who> [--field due=YYYY-MM-DD]
+```
+
+One question per note. When the user relays an answer, write it as a new note; never edit
+the question, which may be a teammate's:
+
+```
+printf '%s\n' "> <the question>" "" "<the answer>" \
+  | kvault add --title "Answer: <topic>" --kind answer --field answers=<question file name> --field for=<who>
+```
+
+The brief's "Open questions" line counts what is still open. With a team store, propose
+sharing a question or answer as below; the same yes-per-note rule applies.
+
 ## Propose sharing with the team
 
 Only when the user's config has a `[team]` table (`kvault team sync` errors otherwise).

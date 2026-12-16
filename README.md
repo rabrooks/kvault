@@ -301,7 +301,8 @@ citations and code fences survive. A chunk whose file changed since it was index
 marked `[stale]` and shown as a preview at most, never quoted in full.
 
 `kvault brief [--cwd P] [--budget N]` prints the context block the SessionStart hook injects
-for a working directory: pinned notes and rules, notes updated in the last 14 days, and
+for a working directory: a count of open questions (see "Open questions"), pinned notes and
+rules, notes updated in the last 14 days, and
 notes elsewhere that link to or share tags with the project (the `session` tag aside), one
 line each with a chunk id. Files the agent already loads at start are left out: `CLAUDE.md`,
 `CLAUDE.local.md` and `.claude/CLAUDE.md` up the directory tree (`AGENTS.md`, else
@@ -311,6 +312,67 @@ The project is the nearest ancestor directory whose name matches a configured ro
 project. The block fits the budget (2000 tokens by default) and stays under 8,000 characters
 so Claude Code does not swap it for a file preview; the header line is byte-stable across
 runs except the counts and a coarse index age at its end.
+
+## Open questions
+
+A team often has questions only one busy person can answer: a client contact you get ten
+minutes with, a PM, a vendor, another team. Whoever is in that meeting should ask everyone's
+open questions, not only their own, and the answers should be findable months later. kvault
+keeps them as notes, by convention:
+
+| Field | On | Meaning |
+|---|---|---|
+| `kind: question` | question | the note is an open question |
+| `for` | both | who can answer it: a person, team or client; one name or a list |
+| `due` | question | optional date; past it, the question counts as overdue |
+| `status: dropped` | question | the author withdrew it (`status: answered` also closes it) |
+| `kind: answer` | answer | the note answers a question |
+| `answers` | answer | the question's file, e.g. `acme/2026-12-12-loyalty-api.md` |
+
+**One note per question.** Separate notes rank better (a hit is that question, not a whole
+list) and never collide in the team store, where a list several people edit in one week
+would have every second share refused.
+
+**An answer is its own note**, never an edit of the question. kvault does not rewrite a
+person's notes, and the question may be a teammate's. A question is open until an answer
+points at it or its author sets `status`. `answers:` is matched on the file name alone,
+ignoring folders, `.md` and case, so the question's path as `kvault list` prints it, its
+team store key, and its bare file name all work. Quote the question in the answer, so a
+search hit on the answer stands on its own. Several answers to one question are fine.
+
+```
+printf 'Can the loyalty API return store-level redemptions, or only chain totals?\n\nContext: decides the per-store dashboard.\n' \
+  | kvault add --title "Loyalty API store-level redemptions" --kind question --field for=nic --field due=2026-12-20
+
+printf '> Can the loyalty API return store-level redemptions?\n\nStore-level, via the nightly v2 export. Access by January.\n' \
+  | kvault add --title "Answer: loyalty API store-level" --kind answer \
+      --field answers=loyalty-api-store-level-redemptions.md --field for=nic
+
+kvault fields for --kind question                          # who questions are for, with counts
+kvault list --where kind=question --where for=nic --show due
+kvault recall "loyalty api store level" --where kind=answer
+```
+
+`--field key=value` adds any frontmatter key to a note; repeat a key for a list
+(`--field for=nic --field for=karl`). Share questions and answers with `kvault team share`
+like any other note, so the whole team sees them.
+
+The brief counts the open questions of the project (its own notes, the team store's notes
+for it, and notes with no project), so a question cannot sit unseen:
+
+```
+Open questions: 4 for nic (oldest 41 days, 1 overdue), 1 for karl-pm. List: `kvault list --where kind=question --show for,due`
+```
+
+Names are grouped ignoring case; the three largest groups are named and the rest summed. A
+team copy of your own question counts once. With none open, the line is left out; when the
+budget is tight it is the last line cut. That `list` also shows answered questions;
+`kvault fields for` shows spelling variants (`nic`, `Nic`) to clean up. No reminders are
+sent: that would need a daemon. For pings, run `kvault list --where kind=question --json`
+from cron.
+
+If a team needs neither searchable answers nor agents raising questions, a shared doc is
+the simpler tool.
 
 ## Claude Code integration
 
@@ -550,7 +612,7 @@ kvault recall <q>... --budget N [--project P] [--where K=V]   search packed to a
                                              2-3 phrasings of one question as separate args
 kvault get <id|path>[:from[:count]]          print a chunk or line window
 kvault brief [--cwd P] [--budget N]          what the SessionStart hook injects
-kvault add --title T [--kind K] [--tags a,b] write a note and index it
+kvault add --title T [--kind K] [--tags a,b] [--field K=V]   write a note and index it
 kvault list [--where K=V] [--show K,K] [--json]   indexed documents, newest first
 kvault fields [key] [--kind K] [--where K=V] frontmatter keys, or one key's values, with counts
 kvault status                                version, roots, counts, absent roots, index age

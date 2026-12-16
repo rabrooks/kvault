@@ -127,6 +127,7 @@ fn run(command: Command) -> kvault::Result<()> {
             root,
             file,
             expected_hash,
+            fields,
         } => add(
             &AddOptions {
                 title,
@@ -143,6 +144,7 @@ fn run(command: Command) -> kvault::Result<()> {
                 root: root.as_deref().map(expand_tilde),
                 expected_hash,
                 cwd: std::env::current_dir()?,
+                fields: kvault::add::parse_fields(&fields)?,
             },
             file.as_deref(),
         ),

@@ -95,6 +95,10 @@ pub enum Command {
         /// Refuse to overwrite unless the existing file's blake3 matches
         #[arg(long)]
         expected_hash: Option<String>,
+        /// More frontmatter, e.g. `--field for=nic --field due=2026-12-20`;
+        /// repeat a key for a list
+        #[arg(long = "field", value_name = "KEY=VALUE")]
+        fields: Vec<String>,
     },
     /// List indexed documents, newest first
     List {

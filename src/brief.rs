@@ -1,9 +1,9 @@
 //! `kvault brief`: the passive context block a `SessionStart` hook injects.
 //!
 //! Not query-driven. For the project a working directory belongs to it
-//! lists pinned notes and rules, recent notes, and notes elsewhere that link
-//! to or share tags with the project, each as one line with a chunk id the
-//! agent can `get`. The header is byte-stable across runs except the counts
+//! counts the project's open questions, then lists pinned notes and rules,
+//! recent notes, and notes elsewhere that link to or share tags with the
+//! project, each as one line with a chunk id the agent can `get`. The header is byte-stable across runs except the counts
 //! at its end, so a cached prompt prefix survives; the whole block fits the
 //! token budget and stays under Claude Code's hook output cap.
 
@@ -102,6 +102,8 @@ pub fn run(store: &Store, opts: &BriefOptions) -> Result<String> {
 pub fn build(store: &Store, opts: &BriefOptions) -> Result<Brief> {
     let project = project_for(store, &opts.cwd)?;
     let header = header(store, project.as_deref())?;
+    let mut questions =
+        crate::questions::brief_line(&crate::questions::open(store, project.as_deref())?);
     let footer = "Search: `kvault recall \"<q>\" \"<q reworded>\" --budget 1500` · Read: `kvault get <id>` · Save: `kvault add`\n";
 
     // Sections in the order they print, which is also the reverse of the
@@ -144,8 +146,12 @@ pub fn build(store: &Store, opts: &BriefOptions) -> Result<Brief> {
         }
     }
 
-    let render = |lines: &[(Section, String)]| {
+    let render = |questions: Option<&str>, lines: &[(Section, String)]| {
         let mut out = header.clone();
+        if let Some(q) = questions {
+            out.push_str(q);
+            out.push('\n');
+        }
         let mut current: Option<Section> = None;
         for (section, line) in lines {
             if current != Some(*section) {
@@ -160,15 +166,17 @@ pub fn build(store: &Store, opts: &BriefOptions) -> Result<Brief> {
         out
     };
     // Every entry is one line, so fitting is just dropping from the tail.
-    let mut text = render(&lines);
+    // The open-questions line goes last: it is what keeps a question from
+    // sitting unseen.
+    let mut text = render(questions.as_deref(), &lines);
     while ByteHeuristic.count(&text) > opts.budget || text.len() > MAX_BYTES {
-        if lines.pop().is_none() {
+        if lines.pop().is_none() && questions.take().is_none() {
             return Ok(Brief {
                 project,
                 ..Brief::default()
             });
         }
-        text = render(&lines);
+        text = render(questions.as_deref(), &lines);
     }
     // One item per line, shed from the tail together.
     items.truncate(lines.len());
