@@ -12,7 +12,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use crate::error::{Error, Result};
 
 /// Current schema version. Bump with every DDL change.
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 /// Minimum `SQLite` version: `FTS5` `contentless_delete` arrived in 3.43.0.
 pub const MIN_SQLITE_VERSION: i32 = 3_043_000;
@@ -160,6 +160,13 @@ CREATE VIRTUAL TABLE chunks_stem_vocab USING fts5vocab(chunks_stem, row);
 UPDATE roots SET parser_version = NULL;
 "#;
 
+/// v8: why a document's frontmatter was ignored, when it did not parse. The
+/// column starts empty, so every root is marked for re-parse.
+const MIGRATE_V8: &str = "
+ALTER TABLE docs ADD COLUMN frontmatter_error TEXT;
+UPDATE roots SET parser_version = NULL;
+";
+
 /// `meta` key holding the configured project aliases as a JSON object,
 /// alias → canonical name. Written by `index` so readers that never load
 /// the config (search, list, brief) resolve names the same way.
@@ -283,6 +290,10 @@ impl Store {
             self.conn.execute_batch(MIGRATE_V7)?;
             current = 7;
         }
+        if current == 7 {
+            self.conn.execute_batch(MIGRATE_V8)?;
+            current = 8;
+        }
         debug_assert_eq!(current, SCHEMA_VERSION);
         self.conn.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
@@ -367,6 +378,14 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// The indexed documents whose frontmatter did not parse.
+    ///
+    /// # Errors
+    /// Returns an error if the query fails.
+    pub fn bad_frontmatter(&self) -> Result<Vec<BadFrontmatter>> {
+        bad_frontmatter(&self.conn)
+    }
+
     /// Read a `meta` value.
     ///
     /// # Errors
@@ -405,6 +424,42 @@ impl Store {
     }
 }
 
+/// A document whose frontmatter block was ignored because it did not parse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadFrontmatter {
+    pub root: PathBuf,
+    pub rel_path: String,
+    /// The YAML error, with line numbers counted from the top of the file.
+    pub error: String,
+}
+
+impl BadFrontmatter {
+    #[must_use]
+    pub fn abs_path(&self) -> PathBuf {
+        self.root.join(&self.rel_path)
+    }
+}
+
+/// [`Store::bad_frontmatter`] on any connection, so the indexer can ask
+/// inside its own transaction. Documents under absent roots are left out,
+/// as they are from every other query.
+pub(crate) fn bad_frontmatter(conn: &Connection) -> Result<Vec<BadFrontmatter>> {
+    let mut stmt = conn.prepare(
+        "SELECT r.path, d.rel_path, d.frontmatter_error FROM docs d
+         JOIN roots r ON r.id = d.root_id
+         WHERE d.active = 1 AND r.present = 1 AND d.frontmatter_error IS NOT NULL
+         ORDER BY r.path, d.rel_path",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(BadFrontmatter {
+            root: PathBuf::from(r.get::<_, String>(0)?),
+            rel_path: r.get(1)?,
+            error: r.get(2)?,
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counts {
     pub roots: i64,
@@ -436,7 +491,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, SCHEMA_VERSION);
-        assert_eq!(s.meta("schema_version").unwrap().as_deref(), Some("7"));
+        assert_eq!(s.meta("schema_version").unwrap().as_deref(), Some("8"));
         let indexes: i64 = s
             .conn()
             .query_row(
@@ -566,6 +621,15 @@ mod tests {
             )
             .unwrap();
         assert_eq!(pv, None, "migrated roots are marked for re-parse");
+        let errors: i64 = s
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM docs WHERE frontmatter_error IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(errors, 0);
         let plan: String = s
             .conn()
             .query_row(

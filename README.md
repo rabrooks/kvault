@@ -163,7 +163,10 @@ Git ignore files are not honoured inside roots (they are often inside ignored di
 Documents are chunked by heading. Sections over 1,200 tokens split at the best blank line or
 rule, never inside a code fence; sections under 40 tokens merge into the next one. Frontmatter is
 optional: `title`, `description`, `kind`/`type`, `tags`, `created`, `updated`, `pinned` are
-lifted, everything else is kept as filterable metadata. `[[wikilinks]]`, relative `.md` links,
+lifted, everything else is kept as filterable metadata. A block that is not valid YAML (often
+an unquoted value containing `: `) is ignored whole and indexed as body text; `kvault index`
+names each such file with the line at fault on every run until it is fixed, and `kvault status`
+counts them. `[[wikilinks]]`, relative `.md` links,
 `- verb [[Target]]` relations, and `- [category] text #tag` observation lines are extracted.
 
 On a corpus of about 630 files: re-hashing everything (`--full`) takes roughly 200 ms, an
@@ -617,7 +620,7 @@ kvault brief [--cwd P] [--budget N]          what the SessionStart hook injects
 kvault add --title T [--kind K] [--tags a,b] [--field K=V]   write a note and index it
 kvault list [--where K=V] [--show K,K] [--json]   indexed documents, newest first
 kvault fields [key] [--kind K] [--where K=V] frontmatter keys, or one key's values, with counts
-kvault status                                version, roots, counts, absent roots, index age
+kvault status                                version, roots, counts, absent roots, bad frontmatter, index age
 kvault update-check [--quiet]                ask crates.io now for a newer release
 kvault report [--since 7d] [--json|--full]   what the query log says about a period
 kvault bench <queries.jsonl> [--baseline]    retrieval quality over a query file

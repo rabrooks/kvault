@@ -383,3 +383,82 @@ fn setup_pi_ignores_an_empty_agent_dir_and_expands_a_tilde() {
         "nothing written relative to the working directory"
     );
 }
+
+#[test]
+fn index_names_notes_whose_frontmatter_does_not_parse_and_hooks_stay_quiet() {
+    let tmp = tempfile::tempdir().unwrap();
+    let notes = tmp.path().join("p/notes");
+    note(&notes.join("good.md"), "---\ntitle: Good\n---\nbody\n");
+    let bad = notes.join("bad.md");
+    note(
+        &bad,
+        "---\ntitle: Bad\ndescription: Step 2): next\n---\nbody\n",
+    );
+    let cfg = tmp.path().join("config.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[[roots]]\npath = \"{}\"\nkind = \"notes\"\n",
+            notes.display()
+        ),
+    )
+    .unwrap();
+    let db = tmp.path().join("index.db");
+    let log = tmp.path().join("hooks.log");
+    let run = |args: &[&str]| {
+        kvault()
+            .env("KVAULT_CONFIG", &cfg)
+            .env("KVAULT_DB", &db)
+            .env("KVAULT_LOG", &log)
+            .args(args)
+            .write_stdin("{}")
+            .assert()
+            .success()
+    };
+
+    let quiet = run(&["index", "--quiet"]);
+    assert!(quiet.get_output().stdout.is_empty());
+    assert!(quiet.get_output().stderr.is_empty());
+
+    // Reported again although nothing changed since the quiet run.
+    let out = run(&["index"]);
+    let stdout = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    assert!(stdout.contains("2 unchanged"), "{stdout}");
+    assert!(
+        stdout.contains("1 note with frontmatter that does not parse"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "warning: {}: frontmatter does not parse",
+            bad.display()
+        )),
+        "{stderr}"
+    );
+    assert!(stderr.contains("at line 3 column"), "{stderr}");
+    assert!(
+        stderr.contains("hint: put the value on that line in double quotes"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("good.md"), "{stderr}");
+
+    run(&["status"]).stdout(predicate::str::contains(
+        "1 note with frontmatter that does not parse; `kvault index` lists it",
+    ));
+
+    let hook = run(&["hook", "session-start"]);
+    let stdout = String::from_utf8_lossy(&hook.get_output().stdout).into_owned();
+    assert!(!stdout.contains("frontmatter"), "{stdout}");
+    assert!(hook.get_output().stderr.is_empty());
+    assert!(!log.exists(), "a frontmatter problem is not a hook error");
+
+    std::fs::write(
+        &bad,
+        "---\ntitle: Bad\ndescription: \"Step 2): next\"\n---\nbody\n",
+    )
+    .unwrap();
+    let out = run(&["index"]);
+    assert!(out.get_output().stderr.is_empty());
+    run(&["status"]).stdout(predicate::str::contains("frontmatter").not());
+}

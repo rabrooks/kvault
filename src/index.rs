@@ -28,7 +28,7 @@ use crate::error::{Error, Result};
 use crate::fuzzy;
 use crate::markdown::{self, Parsed};
 use crate::roots::{self, Root, RootKind};
-use crate::store::{PROJECT_ALIASES_KEY, Store};
+use crate::store::{self, BadFrontmatter, PROJECT_ALIASES_KEY, Store};
 
 /// A file modified within this window of the stored hash time is re-read
 /// even if mtime and size match, because mtime granularity can hide an edit.
@@ -71,6 +71,9 @@ pub struct IndexReport {
     pub errors: usize,
     pub chunks: usize,
     pub links_unresolved: usize,
+    /// Documents in the indexed roots whose frontmatter does not parse,
+    /// whether or not this run re-read them.
+    pub bad_frontmatter: Vec<BadFrontmatter>,
     pub elapsed_ms: u128,
 }
 
@@ -94,6 +97,14 @@ impl std::fmt::Display for IndexReport {
         )?;
         if self.roots_pruned > 0 {
             write!(f, "; {} absent roots pruned", self.roots_pruned)?;
+        }
+        if !self.bad_frontmatter.is_empty() {
+            let n = self.bad_frontmatter.len();
+            write!(
+                f,
+                "; {n} {} with frontmatter that does not parse",
+                if n == 1 { "note" } else { "notes" }
+            )?;
         }
         Ok(())
     }
@@ -192,6 +203,7 @@ pub fn run(config: &Config, store: &mut Store, opts: &IndexOptions) -> Result<In
         }
     }
 
+    let selected_paths: Vec<PathBuf> = selected.iter().map(|r| r.path.clone()).collect();
     for root in selected {
         let (root_id, reparse) = upsert_root(&tx, root)?;
         let errors_before = report.errors;
@@ -207,6 +219,10 @@ pub fn run(config: &Config, store: &mut Store, opts: &IndexOptions) -> Result<In
     }
 
     report.links_unresolved = resolve_links(&tx)?;
+    report.bad_frontmatter = store::bad_frontmatter(&tx)?
+        .into_iter()
+        .filter(|b| selected_paths.contains(&b.root))
+        .collect();
     let now = jiff::Timestamp::now().to_string();
     let aliases = serde_json::to_string(&aliases).map_err(|e| Error::Other(e.into()))?;
     for (key, value) in [
@@ -661,8 +677,9 @@ fn replace_doc(
     clear_doc_children(tx, id)?;
     tx.execute(
         "UPDATE docs SET title = ?1, blake3 = ?2, mtime_ns = ?3, size = ?4, frontmatter = ?5,
-                         kind = ?6, created = ?7, updated = ?8, active = 1, indexed_at = ?9
-         WHERE id = ?10",
+                         kind = ?6, created = ?7, updated = ?8, active = 1, indexed_at = ?9,
+                         frontmatter_error = ?10
+         WHERE id = ?11",
         params![
             parsed.title,
             hash,
@@ -673,6 +690,7 @@ fn replace_doc(
             created,
             updated,
             now_ns(),
+            parsed.frontmatter_error,
             id
         ],
     )?;
