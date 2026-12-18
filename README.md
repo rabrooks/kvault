@@ -237,16 +237,20 @@ word when `recall` judges a weak match. The prompt hook applies groups too, whic
 there: no agent rewords the prompt.
 
 Every group applies to every search, whatever project its note belongs to. No groups
-ship with kvault. `kvault synonyms` lists them with the note each comes from. Synonyms
-notes are left out of search results, which their word lists would otherwise top (find
-them with `--kind synonyms`). To share groups with a team, share the note:
+ship with kvault. `kvault synonyms` lists them with the note each comes from. A synonyms
+note's text is not indexed for search: its word lists would top every result they
+expand, and its words would look like words of the notes to typo correction and the
+prompt hook. `kvault list --kind synonyms` lists the notes themselves. To share groups with a team, share the note:
 `kvault team share notes/synonyms.md --global`.
 
-Measured on the real corpus with a note of 23 groups (singles / paraphrase sets
-together): hit@1 0.90 → 0.88 / 0.58 → 0.67, MRR 0.95 → 0.94 / 0.76 → 0.81, no-answer
-queries kept quiet unchanged. The one single query that dropped searched for "bullhorn",
-which a broad `bullhorn, ats` group tied to every note about applicant tracking: keep
-groups to words that really are interchangeable.
+Measured on a real corpus of about 840 notes with a note of 23 groups, against the same
+index without it: single queries kept hit@1 0.88, hit@5 1.00 and MRR 0.94; paraphrase sets
+searched together kept hit@1 0.67 and MRR 0.81; no-answer queries stayed quiet as often; and
+first wordings wrongly called a weak match fell from 8% to none. The bench's queries were
+written in the notes' own words, so it shows that groups do no harm more than what they
+find; their use is in a word the notes do not use, a teammate's or the prompt's. Keep
+groups to words that really are interchangeable: a broad one such as `bullhorn, ats` ties
+a product to every note about its category.
 
 ### Frontmatter fields
 

@@ -13,7 +13,7 @@
 //! | `strict` | `FTS5` bm25, every positive unit required | 2.0 |
 //! | `fts` | `FTS5` bm25, any positive unit | 1.0 |
 //! | `stem` | `FTS5` bm25 over word stems, every positive unit required | 1.0 |
-//! | `synonym` | `FTS5` bm25 over stems (literal when a word is quoted), every positive unit required, at least one through a synonym | 0.5 |
+//! | `synonym` | `FTS5` bm25 over stems (literal when a word is quoted), every positive unit required, at least one through a synonym | 0.25 |
 //! | `title` | every positive unit appears in `docs.title` or an alias | 1.0 |
 //! | `tags` | query words that equal a tag | 1.0 |
 //! | `browse` | filter-only queries (`tag:x` alone): newest documents first | 1.0 |
@@ -130,8 +130,15 @@ pub struct SearchOptions {
 /// One positive or negative search unit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum Unit {
-    /// A single word; `prefix` means `word*`.
-    Term { word: String, prefix: bool },
+    /// A single word; `prefix` means `word*`. `quoted` records that it was
+    /// typed in quotes (or, in a `lex:` query, without a `*`): exact by
+    /// request, never stemmed or expanded.
+    Term {
+        word: String,
+        prefix: bool,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        quoted: bool,
+    },
     /// Consecutive words, from quotes (`quoted`) or a compound token like
     /// `src/lib.rs`.
     Phrase { words: Vec<String>, quoted: bool },
@@ -143,24 +150,23 @@ pub enum Unit {
 impl Unit {
     fn fts(&self) -> String {
         match self {
-            Self::Term { word, prefix: true } => format!("\"{word}\"*"),
+            Self::Term {
+                word, prefix: true, ..
+            } => format!("\"{word}\"*"),
             Self::Term {
                 word,
                 prefix: false,
+                ..
             } => format!("\"{word}\""),
             Self::Phrase { words, .. } => format!("\"{}\"", words.join(" ")),
             Self::AnyOf { words, .. } => any_of(words.iter().map(|w| format!("\"{w}\""))),
         }
     }
 
-    /// Quoted text: exact by request. A phrase records it; for a word, the
-    /// parser prefix-matches every unquoted word of [`PREFIX_MIN_LEN`] or
-    /// more characters, so a longer word that is not prefix-matched was
-    /// quoted.
+    /// Quoted text: exact by request.
     pub(crate) fn is_quoted(&self) -> bool {
         match self {
-            Self::Term { word, prefix } => !prefix && word.chars().count() >= PREFIX_MIN_LEN,
-            Self::Phrase { quoted, .. } => *quoted,
+            Self::Term { quoted, .. } | Self::Phrase { quoted, .. } => *quoted,
             Self::AnyOf { .. } => false,
         }
     }
@@ -177,6 +183,7 @@ impl Unit {
             Self::Term { word, .. } => Self::Term {
                 word: crate::fuzzy::stem(word),
                 prefix: false,
+                quoted: false,
             },
             Self::Phrase { words, .. } => Self::Phrase {
                 words: stem_all(words),
@@ -205,7 +212,7 @@ impl Unit {
     /// a phrase as consecutive runs. The same test `FTS5` applies.
     fn in_runs(&self, runs: &[String]) -> bool {
         match self {
-            Self::Term { word, prefix } => runs
+            Self::Term { word, prefix, .. } => runs
                 .iter()
                 .any(|r| r == word || (*prefix && r.starts_with(word.as_str()))),
             Self::Phrase { words, .. } => {
@@ -293,7 +300,10 @@ impl Query {
                 1 => {
                     let word = words.into_iter().next().unwrap_or_default();
                     if !tok.quoted && !tok.negated && is_stopword(&word) {
+                        // Searched only when nothing else remains, and
+                        // then exactly: a stopword's stem matches too much.
                         dropped.push(Unit::Term {
+                            quoted: word.chars().count() >= PREFIX_MIN_LEN,
                             word,
                             prefix: false,
                         });
@@ -302,6 +312,7 @@ impl Query {
                     Unit::Term {
                         prefix: !tok.quoted && word.chars().count() >= PREFIX_MIN_LEN,
                         word,
+                        quoted: tok.quoted,
                     }
                 }
                 _ => Unit::Phrase {
@@ -638,10 +649,14 @@ fn lex_units(expr: &str) -> (Vec<Unit>, Vec<Unit>) {
         let unit = match words.len() {
             0 => continue,
             1 if words[0].chars().all(|c| c.is_ascii_digit()) => continue,
-            1 => Unit::Term {
-                word: words.into_iter().next().unwrap_or_default(),
-                prefix,
-            },
+            1 => {
+                let word = words.into_iter().next().unwrap_or_default();
+                Unit::Term {
+                    quoted: tok.quoted || (!prefix && word.chars().count() >= PREFIX_MIN_LEN),
+                    word,
+                    prefix,
+                }
+            }
             _ => Unit::Phrase {
                 words,
                 quoted: tok.quoted,
@@ -1192,24 +1207,38 @@ pub fn expansions(
 ) -> Result<Vec<crate::synonyms::Expansion>> {
     let mut out = Vec::new();
     for e in synonyms.expand(query) {
-        let typed = match &query.positive[e.start..e.end] {
-            [unit] => chunks_matching(store, unit)?,
-            units => {
-                let words = units.iter().map(Unit::needle).collect();
-                chunks_matching(
-                    store,
-                    &Unit::Phrase {
-                        words,
-                        quoted: false,
-                    },
-                )?
-            }
-        };
+        let typed = run_chunks(store, &query.positive[e.start..e.end])?;
         if typed < chunks_with_synonyms(store, &e)? {
             out.push(e);
         }
     }
     Ok(out)
+}
+
+/// How many chunks hold every unit of `run`, literally or by stem.
+fn run_chunks(store: &Store, run: &[Unit]) -> Result<i64> {
+    if let [unit] = run {
+        return chunks_matching(store, unit);
+    }
+    let all = |parts: Vec<String>| format!("({})", parts.join(" AND "));
+    let literal = all(run.iter().map(Unit::fts).collect());
+    let (sql, exprs) = match run.iter().map(Unit::stem_fts).collect::<Option<Vec<_>>>() {
+        Some(stems) => (
+            "SELECT COUNT(*) FROM (SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?1
+             UNION SELECT rowid FROM chunks_stem WHERE chunks_stem MATCH ?2)",
+            vec![literal, all(stems)],
+        ),
+        None => (
+            "SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH ?1",
+            vec![literal],
+        ),
+    };
+    store
+        .conn()
+        .prepare_cached(sql)
+        .map_err(fts_error)?
+        .query_row(params_from_iter(&exprs), |r| r.get::<_, i64>(0))
+        .map_err(fts_error)
 }
 
 /// The synonym stream, over stems unless a word is quoted; `None` when the
@@ -2022,6 +2051,7 @@ mod tests {
         Unit::Term {
             word: w.into(),
             prefix,
+            quoted: !prefix && w.chars().count() >= PREFIX_MIN_LEN,
         }
     }
 

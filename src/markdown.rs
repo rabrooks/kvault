@@ -34,6 +34,16 @@ pub struct Frontmatter {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
+impl Frontmatter {
+    /// Whether this is a synonyms note (`kind: synonyms`, any case).
+    #[must_use]
+    pub fn is_synonyms(&self) -> bool {
+        self.kind
+            .as_deref()
+            .is_some_and(|k| k.eq_ignore_ascii_case(SYNONYMS_KIND))
+    }
+}
+
 /// One heading section of a document. Byte offsets are into the full file
 /// text, frontmatter included.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,11 +172,7 @@ pub fn parse(text: &str, fallback_title: &str) -> Parsed {
 
     let links = collect_links(body, body_start, &line_index);
     let observations = collect_observations(body, body_start, &line_index);
-    let synonyms = if frontmatter
-        .kind
-        .as_deref()
-        .is_some_and(|k| k.eq_ignore_ascii_case(SYNONYMS_KIND))
-    {
+    let synonyms = if frontmatter.is_synonyms() {
         collect_synonyms(body)
     } else {
         Vec::new()

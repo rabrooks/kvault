@@ -182,7 +182,10 @@ impl<'a> Corrector<'a> {
             if keep.contains(&i) {
                 continue;
             }
-            let Unit::Term { word, prefix: true } = &*unit else {
+            let Unit::Term {
+                word, prefix: true, ..
+            } = &*unit
+            else {
                 continue;
             };
             let typed = word.clone();
