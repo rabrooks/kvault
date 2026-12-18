@@ -1,7 +1,7 @@
 ---
 name: kvault
 description: Search and save long-term notes and memories across projects. Use before answering "what did we decide", "have I seen this before", or "where is X documented", and to save a durable decision.
-allowed-tools: Bash(kvault recall *), Bash(kvault search *), Bash(kvault get *), Bash(kvault add *), Bash(kvault list *), Bash(kvault fields *), Bash(kvault fields), Bash(kvault index *), Bash(kvault index), Bash(kvault status), Bash(kvault brief *), Bash(kvault team sync *), Bash(kvault team sync), Bash(kvault team share --propose *)
+allowed-tools: Bash(kvault recall *), Bash(kvault search *), Bash(kvault get *), Bash(kvault add *), Bash(kvault list *), Bash(kvault fields *), Bash(kvault fields), Bash(kvault synonyms), Bash(kvault index *), Bash(kvault index), Bash(kvault status), Bash(kvault brief *), Bash(kvault team sync *), Bash(kvault team sync), Bash(kvault team share --propose *)
 ---
 
 # kvault
@@ -36,6 +36,11 @@ question; a single phrasing still works. Within a phrasing:
 - `tag:devops` filters; `tag:x` alone lists tagged notes newest first
 - `--budget` is tokens of output; 600 for a quick check, 1500 by default, 3000 when
   the answer is probably long
+
+kvault matches word stems and corrects typos on its own. A line "Searched for X in place
+of Y" names a correction; "Also searched for X (a synonym of Y)" names a synonym group
+used. If the correction is wrong, search again with the word in quotes, which is never
+corrected or expanded.
 
 A reply that starts with "Weak match" means no note contains much of your phrasings
 and only references are listed. Usually there is no note on it: say so, or try once
@@ -72,6 +77,23 @@ is taken by a different note, pick a more specific title. Save decisions with th
 one line of claim then detail. Session notes (`kind: session`) are written
 automatically on every stop; promote anything durable out of them with `add`, do
 not edit them.
+
+## Teach it the team's words
+
+When a search missed a note because it used another name for the thing (the user says
+"timesheet", the notes say "timecard"), propose writing that down so the next search,
+and the prompt hook, find it without rewording:
+
+- Two words or phrases the team uses interchangeably: a synonym group, one list item
+  in a note with `kind: synonyms` frontmatter (`- timecard, timesheet, time card`).
+  Run `kvault synonyms` first: add the line to an existing synonyms note rather than
+  starting another, and do not repeat a group already there.
+- One note known by another name (a project codename, an old title): an `aliases:` list
+  in that note's frontmatter.
+
+Show the user the exact line and the file, and write it only after they say yes. Keep
+groups to words that really mean the same thing: a product and its category (`bullhorn,
+ats`) ties the product to every note about the category. Then run `kvault index`.
 
 ## Questions only a person can answer
 

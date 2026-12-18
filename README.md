@@ -12,8 +12,13 @@ session in any of them sees.
 
 ## Status
 
-**0.5.0, beta, in trial use.** Indexing, search, budgeted recall, the session brief, the
+**0.6.0, beta, in trial use.** Indexing, search, budgeted recall, the session brief, the
 Claude Code hooks and skill, session capture, `add`, the query log and `report` all work.
+New in 0.6.0: word stems and typo correction in search, several phrasings in one `recall`,
+filters on any frontmatter key (`--where`, `kvault fields`), open questions in the brief, a
+warning for frontmatter that does not parse, and synonym groups and `aliases:`. The index
+schema changed, so the first `kvault index` after upgrading re-parses every note once (a few
+seconds for about 800 notes); an older kvault cannot open the upgraded index.
 The pi and opencode integrations (`kvault setup pi|opencode`) are new and have been run
 end to end only in scripted sessions. The team store (`kvault team`, new in 0.5.0) is tested
 against a shared folder and an S3 emulator, not yet against a real bucket.
