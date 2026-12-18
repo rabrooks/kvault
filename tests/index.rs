@@ -1032,3 +1032,88 @@ fn links_are_only_written_when_their_target_changes() {
     assert_eq!(count(&fx.store, "SELECT COUNT(*) FROM link_writes"), 0);
     assert_eq!(resolved(&fx.store), before);
 }
+
+#[test]
+fn frontmatter_that_does_not_parse_is_reported_until_fixed() {
+    let mut fx = fixture();
+    let bad = fx.base.join("proj-a/notes/broken.md");
+    let text =
+        "---\nkind: question\ndescription: Shared memory (step 2): next\n---\n# Broken\n\nBody.\n";
+    write(&bad, text);
+    let r = index::run(&fx.config, &mut fx.store, &IndexOptions::default()).unwrap();
+    assert_eq!(r.bad_frontmatter.len(), 1);
+    let b = &r.bad_frontmatter[0];
+    assert_eq!(b.abs_path(), bad);
+    assert!(b.error.contains("at line 3 column"), "{}", b.error);
+    assert!(
+        r.to_string()
+            .contains("1 note with frontmatter that does not parse")
+    );
+    assert_eq!(fx.store.bad_frontmatter().unwrap(), r.bad_frontmatter);
+
+    // An unchanged file is not re-read, and is still reported.
+    age_all(&fx.base);
+    let r = index::run(&fx.config, &mut fx.store, &IndexOptions::default()).unwrap();
+    assert_eq!(r.added + r.updated, 0);
+    assert_eq!(r.bad_frontmatter.len(), 1);
+
+    // A run over another root does not report it.
+    let r = index::run(
+        &fx.config,
+        &mut fx.store,
+        &IndexOptions {
+            only_root: Some(fx.base.join("proj-b/notes")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(r.bad_frontmatter.is_empty());
+    assert_eq!(fx.store.bad_frontmatter().unwrap().len(), 1);
+
+    // Fixed: the report clears and the fields count again.
+    write(
+        &bad,
+        "---\nkind: question\ndescription: \"Shared memory (step 2): next\"\n---\n# Broken\n\nBody.\n",
+    );
+    let r = index::run(&fx.config, &mut fx.store, &IndexOptions::default()).unwrap();
+    assert!(r.bad_frontmatter.is_empty());
+    assert!(!r.to_string().contains("frontmatter"));
+    assert_eq!(
+        count(
+            &fx.store,
+            "SELECT COUNT(*) FROM docs WHERE rel_path = 'broken.md' AND kind = 'question'"
+        ),
+        1
+    );
+
+    // A deleted note is no longer reported.
+    write(&bad, text);
+    index::run(&fx.config, &mut fx.store, &IndexOptions::default()).unwrap();
+    std::fs::remove_file(&bad).unwrap();
+    let r = index::run(&fx.config, &mut fx.store, &IndexOptions::default()).unwrap();
+    assert!(r.bad_frontmatter.is_empty());
+}
+
+#[test]
+fn an_index_from_before_the_check_finds_notes_broken_long_ago() {
+    let fx = fixture();
+    write(
+        &fx.base.join("proj-a/notes/old.md"),
+        "---\ndescription: Step 2): next\n---\nbody\n",
+    );
+    let mut store = fx.store;
+    index::run(&fx.config, &mut store, &IndexOptions::default()).unwrap();
+    // Undo v8 by hand: what a database written before the check holds.
+    store
+        .conn()
+        .execute_batch("ALTER TABLE docs DROP COLUMN frontmatter_error; PRAGMA user_version = 7;")
+        .unwrap();
+    drop(store);
+    age_all(&fx.base);
+
+    let mut store = Store::open(&fx.base.join("index.db")).unwrap();
+    let r = index::run(&fx.config, &mut store, &IndexOptions::default()).unwrap();
+    assert_eq!(r.updated, r.scanned, "every file is re-parsed once");
+    assert_eq!(r.bad_frontmatter.len(), 1);
+    assert_eq!(r.bad_frontmatter[0].rel_path, "old.md");
+}

@@ -99,6 +99,8 @@ pub struct Parsed {
     /// Lower-cased, de-duplicated: frontmatter tags plus observation tags.
     pub tags: Vec<String>,
     pub observations: Vec<Observation>,
+    /// Why the frontmatter block was ignored, when it did not parse.
+    pub frontmatter_error: Option<String>,
 }
 
 /// Parse a markdown file. `fallback_title` is used when neither frontmatter
@@ -106,7 +108,11 @@ pub struct Parsed {
 #[must_use]
 pub fn parse(text: &str, fallback_title: &str) -> Parsed {
     let counter = ByteHeuristic;
-    let (frontmatter, body_start) = split_frontmatter(text);
+    let FrontmatterSplit {
+        frontmatter,
+        body_start,
+        error: frontmatter_error,
+    } = read_frontmatter(text);
     let body = &text[body_start..];
     let line_index = LineIndex::new(text);
 
@@ -165,23 +171,49 @@ pub fn parse(text: &str, fallback_title: &str) -> Parsed {
         links,
         tags,
         observations,
+        frontmatter_error,
     }
 }
 
 // ---------------------------------------------------------------- frontmatter
+
+/// The result of [`read_frontmatter`].
+#[derive(Debug, Clone, Default)]
+pub struct FrontmatterSplit {
+    /// Default when the file has no frontmatter or it does not parse.
+    pub frontmatter: Frontmatter,
+    /// Byte offset of the body.
+    pub body_start: usize,
+    /// Why a closed `---` block was ignored, with line numbers counted from
+    /// the top of the file.
+    pub error: Option<String>,
+}
 
 /// Split `---` frontmatter off the top of the file. Returns the parsed
 /// frontmatter (default if absent or malformed) and the body's byte offset.
 /// A malformed block is treated as body text so nothing is lost.
 #[must_use]
 pub fn split_frontmatter(text: &str) -> (Frontmatter, usize) {
+    let split = read_frontmatter(text);
+    (split.frontmatter, split.body_start)
+}
+
+/// [`split_frontmatter`], also saying why a block that did not parse was
+/// ignored. A file whose opening `---` is never closed is not an error: it
+/// is more likely a thematic break than frontmatter.
+#[must_use]
+pub fn read_frontmatter(text: &str) -> FrontmatterSplit {
     let bom = if text.starts_with('\u{feff}') { 3 } else { 0 };
+    let none = FrontmatterSplit {
+        body_start: bom,
+        ..FrontmatterSplit::default()
+    };
     let t = &text[bom..];
     let Some(first_nl) = t.find('\n') else {
-        return (Frontmatter::default(), bom);
+        return none;
     };
     if t[..first_nl].trim_end_matches('\r') != "---" {
-        return (Frontmatter::default(), bom);
+        return none;
     }
     let mut pos = first_nl + 1;
     while pos <= t.len() {
@@ -189,10 +221,16 @@ pub fn split_frontmatter(text: &str) -> (Frontmatter, usize) {
         let line = t[pos..end].trim_end_matches('\r');
         if line == "---" || line == "..." {
             let yaml = &t[first_nl + 1..pos];
-            let body_start = bom + (end + 1).min(t.len());
             return match parse_yaml(yaml) {
-                Some(fm) => (fm, body_start),
-                None => (Frontmatter::default(), bom),
+                Ok(frontmatter) => FrontmatterSplit {
+                    frontmatter,
+                    body_start: bom + (end + 1).min(t.len()),
+                    error: None,
+                },
+                Err(error) => FrontmatterSplit {
+                    error: Some(error),
+                    ..none
+                },
             };
         }
         if end == t.len() {
@@ -200,16 +238,29 @@ pub fn split_frontmatter(text: &str) -> (Frontmatter, usize) {
         }
         pos = end + 1;
     }
-    (Frontmatter::default(), bom)
+    none
 }
 
-fn parse_yaml(yaml: &str) -> Option<Frontmatter> {
+/// Parse a frontmatter block. The error's line numbers count from the top of
+/// the file, whose first line is the opening `---`.
+fn parse_yaml(yaml: &str) -> std::result::Result<Frontmatter, String> {
     if yaml.trim().is_empty() {
-        return Some(Frontmatter::default());
+        return Ok(Frontmatter::default());
     }
-    let value: serde_json::Value = serde_norway::from_str(yaml).ok()?;
+    let value: serde_json::Value = match serde_norway::from_str(yaml) {
+        Ok(v) => v,
+        Err(e) => {
+            let message = shift_line_numbers(&e.to_string(), 1);
+            return Err(match e.location() {
+                Some(at) if !message.contains("line ") => {
+                    format!("{message} at line {}", at.line() + 1)
+                }
+                _ => message,
+            });
+        }
+    };
     let serde_json::Value::Object(map) = value else {
-        return None;
+        return Err("it is not a list of `key: value` lines".to_owned());
     };
     let mut fm = Frontmatter::default();
     for (k, v) in map {
@@ -239,7 +290,26 @@ fn parse_yaml(yaml: &str) -> Option<Frontmatter> {
             }
         }
     }
-    Some(fm)
+    Ok(fm)
+}
+
+/// Add `by` to every `line N` in a YAML error message, whose lines count
+/// from the start of the block rather than the file.
+fn shift_line_numbers(message: &str, by: usize) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(i) = rest.find("line ") {
+        let after = &rest[i + "line ".len()..];
+        let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        out.push_str(&rest[..i + "line ".len()]);
+        match after[..digits].parse::<usize>() {
+            Ok(n) => out.push_str(&(n + by).to_string()),
+            Err(_) => out.push_str(&after[..digits]),
+        }
+        rest = &after[digits..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn scalar_string(v: &serde_json::Value) -> Option<String> {
@@ -911,6 +981,65 @@ mod tests {
         let text = "---\nnever closed\n# H\n";
         let (_, start) = split_frontmatter(text);
         assert_eq!(start, 0);
+    }
+
+    #[test]
+    fn frontmatter_that_does_not_parse_says_why_with_file_lines() {
+        let cases = [
+            (
+                "---\ntitle: T\ndescription: Shared memory (step 2): next\n---\nbody",
+                "mapping values are not allowed in this context at line 3 column 36",
+            ),
+            (
+                "---\ntitle: T\ntags:\n\t- a\n---\nbody",
+                "found character that cannot start any token at line 4 column 1",
+            ),
+            (
+                "---\ntitle: \"unclosed\ntags: [a]\n---\nbody",
+                "while scanning a quoted scalar at line 2 column 8",
+            ),
+            (
+                "---\n- a\n- b\n---\nbody",
+                "not a list of `key: value` lines",
+            ),
+            (
+                "\u{feff}---\na: 1\nb: c: d\n---\nbody",
+                "at line 3 column 5",
+            ),
+        ];
+        for (text, want) in cases {
+            let split = read_frontmatter(text);
+            let error = split.error.unwrap_or_default();
+            assert!(error.contains(want), "{text:?}: {error}");
+            assert_eq!(split.frontmatter, Frontmatter::default());
+            assert_eq!(
+                split.body_start,
+                if text.starts_with('\u{feff}') { 3 } else { 0 }
+            );
+            assert_eq!(parse(text, "stem").frontmatter_error, Some(error));
+        }
+    }
+
+    #[test]
+    fn frontmatter_that_parses_or_is_absent_has_no_error() {
+        for text in [
+            "# no frontmatter\n",
+            "---\n---\nbody",
+            "---\ntitle: \"a: b\"\n---\nbody",
+            "---\nnever closed\n# H\n",
+        ] {
+            assert_eq!(read_frontmatter(text).error, None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn shifting_line_numbers_leaves_other_text_alone() {
+        assert_eq!(
+            shift_line_numbers("x at line 2 column 3, y at line 10 column 1", 1),
+            "x at line 3 column 3, y at line 11 column 1"
+        );
+        assert_eq!(shift_line_numbers("a line of text", 1), "a line of text");
+        assert_eq!(shift_line_numbers("ends with line ", 1), "ends with line ");
     }
 
     #[test]

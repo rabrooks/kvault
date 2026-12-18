@@ -330,8 +330,28 @@ fn run_index(opts: &IndexOptions) -> kvault::Result<()> {
     let report = index::run(&config, &mut store, opts)?;
     if !opts.quiet {
         outln!("{report}");
+        warn_bad_frontmatter(&report.bad_frontmatter);
     }
     Ok(())
+}
+
+/// Name each note whose frontmatter is ignored, on every run until it is
+/// fixed: an unchanged file is not re-read, so a one-time warning would be
+/// lost after the run that first saw it.
+fn warn_bad_frontmatter(bad: &[kvault::store::BadFrontmatter]) {
+    for b in bad {
+        eprintln!(
+            "warning: {}: frontmatter does not parse, so all its fields are ignored: {}",
+            b.abs_path().display(),
+            b.error
+        );
+    }
+    if !bad.is_empty() {
+        eprintln!(
+            "hint: put the value on that line in double quotes, escaping any inside as \\\", \
+             e.g. description: \"Step 2: the \\\"next\\\" one\""
+        );
+    }
 }
 
 /// A root for a notes path given on the command line: absolute, `~` kept
@@ -818,6 +838,14 @@ fn status() -> kvault::Result<()> {
         for (path, docs) in store.absent_roots()? {
             outln!(
                 "         absent: {path} ({docs} docs hidden; `kvault index --prune` drops them)"
+            );
+        }
+        let bad = store.bad_frontmatter()?.len();
+        if bad > 0 {
+            outln!(
+                "         {bad} {} with frontmatter that does not parse; `kvault index` lists {}",
+                if bad == 1 { "note" } else { "notes" },
+                if bad == 1 { "it" } else { "them" }
             );
         }
         if let Some(t) = store.meta("last_index_at")? {
