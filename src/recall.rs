@@ -36,6 +36,7 @@ use crate::get::{self, ChunkRef, Text};
 use crate::pack::{self, ByteHeuristic, Limits, Packed, Tier};
 use crate::search::{self, Hit, PhrasedHit, Query, SearchOptions, SearchResult};
 use crate::store::Store;
+use crate::synonyms::{self, Expansion};
 
 /// Hits that can be shown with any text. Ranks past the preview band are
 /// one-line references, so more than this is rarely worth its lines.
@@ -300,6 +301,7 @@ pub fn run_phrasings(store: &Store, queries: &[Query], opts: &RecallOptions) -> 
     )?;
     let multi = queries.len() > 1;
     let corrections = result.corrections();
+    let expansions = result.synonyms();
     let total = result.hits.len();
     let mut hits = result.hits.into_iter();
     let mut files = Files::default();
@@ -327,6 +329,7 @@ pub fn run_phrasings(store: &Store, queries: &[Query], opts: &RecallOptions) -> 
         budget: opts.budget,
         weak: weak.then_some(coverage.unwrap_or(0.0)),
         corrections: &corrections,
+        synonyms: &expansions,
     };
     let render = |tiers: &[Option<Tier>]| match opts.format {
         RecallFormat::Md => render_md(&frame, &prepared, tiers),
@@ -451,6 +454,7 @@ struct Frame<'a> {
     /// The best share of the query found, when the match is weak.
     weak: Option<f64>,
     corrections: &'a [Correction],
+    synonyms: &'a [Expansion],
 }
 
 impl Frame<'_> {
@@ -469,9 +473,10 @@ fn render_md(frame: &Frame<'_>, prepared: &[Prepared], tiers: &[Option<Tier>]) -
     let shown = tiers.iter().flatten().count();
     let mut out = String::new();
     let corrected = fuzzy::describe(frame.corrections);
+    let expanded = synonyms::describe(frame.synonyms);
     if total == 0 {
         let _ = writeln!(out, "No results for {quoted}.");
-        if let Some(line) = corrected {
+        for line in [corrected, expanded].into_iter().flatten() {
             let _ = writeln!(out, "{line}");
         }
         return out;
@@ -482,7 +487,7 @@ fn render_md(frame: &Frame<'_>, prepared: &[Prepared], tiers: &[Option<Tier>]) -
         total.to_string()
     };
     let _ = writeln!(out, "## recall {quoted} ({shown} of {total_label} hits)\n");
-    if let Some(line) = corrected {
+    for line in [corrected, expanded].into_iter().flatten() {
         let _ = writeln!(out, "{line}\n");
     }
     if let Some(share) = frame.weak {
@@ -524,6 +529,8 @@ struct JsonOut<'a> {
     weak_match: Option<f64>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     corrections: &'a [Correction],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    synonyms: &'a [Expansion],
     entries: Vec<Entry>,
     omitted: usize,
 }
@@ -542,6 +549,7 @@ fn render_json(frame: &Frame<'_>, prepared: &[Prepared], tiers: &[Option<Tier>])
         total,
         weak_match: frame.weak.map(|w| (w * 100.0).round() / 100.0),
         corrections: frame.corrections,
+        synonyms: frame.synonyms,
         omitted: total - entries.len(),
         entries,
     };

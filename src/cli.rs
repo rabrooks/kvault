@@ -126,6 +126,10 @@ pub enum Command {
         #[command(flatten)]
         scope: DocScope,
     },
+    /// The synonym groups searches expand, with the note each comes from.
+    /// Groups are written in notes of `kind: synonyms`, one per list item:
+    /// `- s3, object storage`
+    Synonyms,
     /// Share notes with your team through the team store
     Team {
         #[command(subcommand)]

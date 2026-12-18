@@ -41,7 +41,7 @@ pub const TOKENIZER_ID: &str = "bytes36";
 /// tags, title rules) or the chunk id derivation changes. Each root records
 /// the version it was parsed with; a mismatch forces every file under it to
 /// be re-parsed on the next run.
-pub const PARSER_VERSION: &str = "4";
+pub const PARSER_VERSION: &str = "5";
 
 #[derive(Debug, Clone, Default)]
 pub struct IndexOptions {
@@ -674,12 +674,15 @@ fn replace_doc(
     let (created, updated) = doc_times(&parsed, &file.abs_path);
     let frontmatter_json = frontmatter_json(&parsed);
 
+    let aliases =
+        (!parsed.frontmatter.aliases.is_empty()).then(|| parsed.frontmatter.aliases.join("\n"));
+
     clear_doc_children(tx, id)?;
     tx.execute(
         "UPDATE docs SET title = ?1, blake3 = ?2, mtime_ns = ?3, size = ?4, frontmatter = ?5,
                          kind = ?6, created = ?7, updated = ?8, active = 1, indexed_at = ?9,
-                         frontmatter_error = ?10
-         WHERE id = ?11",
+                         frontmatter_error = ?10, aliases = ?11
+         WHERE id = ?12",
         params![
             parsed.title,
             hash,
@@ -691,16 +694,12 @@ fn replace_doc(
             updated,
             now_ns(),
             parsed.frontmatter_error,
+            aliases,
             id
         ],
     )?;
 
-    // A frontmatter description is a one-line summary; indexing it with the
-    // title makes single-fact files findable by their summary.
-    let fts_title = match &parsed.frontmatter.description {
-        Some(d) => format!("{} — {d}", parsed.title),
-        None => parsed.title.clone(),
-    };
+    let fts_title = fts_title(&parsed);
 
     let mut ins_chunk = tx.prepare_cached(
         "INSERT INTO chunks(doc_id, ordinal, heading_path, level, start_line, end_line,
@@ -766,6 +765,32 @@ fn replace_doc(
     for o in &parsed.observations {
         ins_obs.execute(params![id, o.line, o.category, o.text])?;
     }
+    insert_synonyms(tx, id, &parsed.synonyms)
+}
+
+/// The text indexed as a document's title. A frontmatter description is a
+/// one-line summary, and aliases are the note's other names; indexing them
+/// with the title makes a note findable by its summary and by any of its
+/// names.
+fn fts_title(parsed: &Parsed) -> String {
+    let mut title = parsed.title.clone();
+    if let Some(d) = &parsed.frontmatter.description {
+        title = format!("{title} — {d}");
+    }
+    if !parsed.frontmatter.aliases.is_empty() {
+        title = format!("{title} — {}", parsed.frontmatter.aliases.join(", "));
+    }
+    title
+}
+
+fn insert_synonyms(tx: &Transaction<'_>, id: i64, groups: &[Vec<String>]) -> Result<()> {
+    let mut ins =
+        tx.prepare_cached("INSERT INTO synonyms(doc_id, grp, term) VALUES (?1, ?2, ?3)")?;
+    for (grp, group) in groups.iter().enumerate() {
+        for term in group {
+            ins.execute(params![id, i64::try_from(grp).unwrap_or(i64::MAX), term])?;
+        }
+    }
     Ok(())
 }
 
@@ -796,6 +821,7 @@ fn clear_doc_children(tx: &Transaction<'_>, id: i64) -> Result<()> {
     tx.execute("DELETE FROM chunks WHERE doc_id = ?1", params![id])?;
     tx.execute("DELETE FROM links WHERE from_doc_id = ?1", params![id])?;
     tx.execute("DELETE FROM tags WHERE doc_id = ?1", params![id])?;
+    tx.execute("DELETE FROM synonyms WHERE doc_id = ?1", params![id])?;
     Ok(())
 }
 
@@ -877,55 +903,69 @@ pub(crate) fn normalize_date(s: &str) -> Option<String> {
     None
 }
 
+/// A document a link may point at, keyed the ways a link names one.
+struct DocKey {
+    id: i64,
+    root_id: i64,
+    rel_path: String,
+    stem: String,
+    title: String,
+    aliases: Vec<String>,
+}
+
+/// Every document of a present root, in root path and file path order.
+fn link_targets(tx: &Transaction<'_>) -> Result<Vec<DocKey>> {
+    let mut stmt = tx.prepare(
+        "SELECT d.id, d.root_id, d.rel_path, d.title, d.aliases
+         FROM docs d JOIN roots r ON r.id = d.root_id
+         WHERE d.active = 1 AND r.present = 1
+         ORDER BY r.path, d.rel_path",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let rel_path: String = r.get(2)?;
+        let stem = Path::new(&rel_path)
+            .file_stem()
+            .map(|s| link_key(&s.to_string_lossy()))
+            .unwrap_or_default();
+        Ok(DocKey {
+            id: r.get(0)?,
+            root_id: r.get(1)?,
+            rel_path,
+            stem,
+            title: link_key(&r.get::<_, String>(3)?),
+            aliases: r
+                .get::<_, Option<String>>(4)?
+                .map(|a| a.lines().map(link_key).collect())
+                .unwrap_or_default(),
+        })
+    })?;
+    Ok(rows.filter_map(std::result::Result::ok).collect())
+}
+
 /// Resolve every link's `to_doc_id` from scratch so incremental runs produce
 /// the same graph as a full rebuild. Returns how many remain unresolved.
 /// Order: relative path in the same root, file stem in the same root, title in
-/// the same root, then the same three across all roots, where the first by
-/// root path and file path wins so the choice does not depend on the order
-/// documents were first indexed in. Documents of a root that is absent are
+/// the same root, an `aliases:` name in the same root, then the same across
+/// all roots, where the first by root path and file path wins so the choice
+/// does not depend on the order documents were first indexed in. Documents of a root that is absent are
 /// not candidates: no result can show them. Only links whose target changed
 /// are written, since this runs on every index, single-root hook runs
 /// included.
 fn resolve_links(tx: &Transaction<'_>) -> Result<usize> {
-    struct DocKey {
-        id: i64,
-        root_id: i64,
-        rel_path: String,
-        stem: String,
-        title: String,
-    }
-    let docs: Vec<DocKey> = {
-        let mut stmt = tx.prepare(
-            "SELECT d.id, d.root_id, d.rel_path, d.title
-                 FROM docs d JOIN roots r ON r.id = d.root_id
-                 WHERE d.active = 1 AND r.present = 1
-                 ORDER BY r.path, d.rel_path",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            let rel_path: String = r.get(2)?;
-            let stem = Path::new(&rel_path)
-                .file_stem()
-                .map(|s| link_key(&s.to_string_lossy()))
-                .unwrap_or_default();
-            Ok(DocKey {
-                id: r.get(0)?,
-                root_id: r.get(1)?,
-                rel_path,
-                stem,
-                title: link_key(&r.get::<_, String>(3)?),
-            })
-        })?;
-        rows.filter_map(std::result::Result::ok).collect()
-    };
+    let docs = link_targets(tx)?;
     let by_path: HashMap<(i64, &str), i64> = docs
         .iter()
         .map(|d| ((d.root_id, d.rel_path.as_str()), d.id))
         .collect();
     let mut by_stem: HashMap<&str, Vec<&DocKey>> = HashMap::new();
     let mut by_title: HashMap<&str, Vec<&DocKey>> = HashMap::new();
+    let mut by_alias: HashMap<&str, Vec<&DocKey>> = HashMap::new();
     for d in &docs {
         by_stem.entry(d.stem.as_str()).or_default().push(d);
         by_title.entry(d.title.as_str()).or_default().push(d);
+        for a in &d.aliases {
+            by_alias.entry(a.as_str()).or_default().push(d);
+        }
     }
 
     let links: Vec<(i64, i64, String, String, String, Option<i64>)> = {
@@ -973,6 +1013,7 @@ fn resolve_links(tx: &Transaction<'_>) -> Result<usize> {
                 .copied()
                 .or_else(|| pick(by_stem.get(stem_key.as_str()), root_id))
                 .or_else(|| pick(by_title.get(key.as_str()), root_id))
+                .or_else(|| pick(by_alias.get(key.as_str()), root_id))
         };
         if resolved != current {
             upd.execute(params![resolved, rowid])?;

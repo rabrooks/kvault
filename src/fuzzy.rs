@@ -160,12 +160,28 @@ impl<'a> Corrector<'a> {
     /// # Errors
     /// Returns an error if the index cannot be read.
     pub fn correct(&mut self, query: &Query) -> Result<(Query, Vec<Correction>)> {
+        self.correct_except(query, &[])
+    }
+
+    /// [`Corrector::correct`], leaving the positive units at the indices in
+    /// `keep` as typed (words that name a synonym group).
+    ///
+    /// # Errors
+    /// Returns an error if the index cannot be read.
+    pub fn correct_except(
+        &mut self,
+        query: &Query,
+        keep: &[usize],
+    ) -> Result<(Query, Vec<Correction>)> {
         let mut out = query.clone();
         let mut corrections = Vec::new();
         if out.lexical.is_some() {
             return Ok((out, corrections));
         }
-        for unit in &mut out.positive {
+        for (i, unit) in out.positive.iter_mut().enumerate() {
+            if keep.contains(&i) {
+                continue;
+            }
             let Unit::Term { word, prefix: true } = &*unit else {
                 continue;
             };

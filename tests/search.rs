@@ -698,10 +698,11 @@ fn an_index_from_before_stemming_is_rebuilt_on_the_next_run() {
     let fx = fixture();
     let db = fx.base.join("index.db");
     {
-        // Undo v8 and v7 by hand: what a database written by kvault 0.5 holds.
+        // Undo v9, v8 and v7 by hand: what a database written by kvault 0.5 holds.
         let conn = fx.store.conn();
         conn.execute_batch(
-            "ALTER TABLE docs DROP COLUMN frontmatter_error;
+            "DROP TABLE synonyms; ALTER TABLE docs DROP COLUMN aliases;
+             ALTER TABLE docs DROP COLUMN frontmatter_error;
              DROP TABLE chunks_stem_vocab; DROP TABLE chunks_vocab; DROP TABLE chunks_stem;
              PRAGMA user_version = 6;",
         )
@@ -821,6 +822,7 @@ fn prompt_typos_only_refine_a_prompt_that_already_matches() {
         &fx.store,
         &words(&["phrases", "worked"]),
         &mut Corrector::new(&fx.store),
+        &kvault::synonyms::Synonyms::default(),
     )
     .unwrap();
     assert_eq!(
@@ -836,6 +838,7 @@ fn prompt_typos_only_refine_a_prompt_that_already_matches() {
         &fx.store,
         &words(&["provisioned", "autoscaler", "phrases"]),
         &mut Corrector::new(&fx.store),
+        &kvault::synonyms::Synonyms::default(),
     )
     .unwrap();
     assert_eq!(refined.exact, 2, "{refined:?}");

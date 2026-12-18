@@ -29,6 +29,8 @@ pub struct Frontmatter {
     pub created: Option<String>,
     pub updated: Option<String>,
     pub pinned: bool,
+    /// Other names the note goes by (`aliases:`, a string or a list).
+    pub aliases: Vec<String>,
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
@@ -101,6 +103,9 @@ pub struct Parsed {
     pub observations: Vec<Observation>,
     /// Why the frontmatter block was ignored, when it did not parse.
     pub frontmatter_error: Option<String>,
+    /// Synonym groups, for a note of `kind: synonyms` (see
+    /// [`SYNONYMS_KIND`]); empty otherwise.
+    pub synonyms: Vec<Vec<String>>,
 }
 
 /// Parse a markdown file. `fallback_title` is used when neither frontmatter
@@ -136,7 +141,11 @@ pub fn parse(text: &str, fallback_title: &str) -> Parsed {
     // `description`) has no body to chunk, and a document with no chunk has
     // no row in the search index: give it one empty chunk to carry its
     // title and description.
-    if chunks.is_empty() && (frontmatter.title.is_some() || frontmatter.description.is_some()) {
+    if chunks.is_empty()
+        && (frontmatter.title.is_some()
+            || frontmatter.description.is_some()
+            || !frontmatter.aliases.is_empty())
+    {
         chunks.push(make_chunk(
             text,
             body_start,
@@ -153,6 +162,15 @@ pub fn parse(text: &str, fallback_title: &str) -> Parsed {
 
     let links = collect_links(body, body_start, &line_index);
     let observations = collect_observations(body, body_start, &line_index);
+    let synonyms = if frontmatter
+        .kind
+        .as_deref()
+        .is_some_and(|k| k.eq_ignore_ascii_case(SYNONYMS_KIND))
+    {
+        collect_synonyms(body)
+    } else {
+        Vec::new()
+    };
 
     let mut tags: Vec<String> = frontmatter
         .tags
@@ -172,6 +190,7 @@ pub fn parse(text: &str, fallback_title: &str) -> Parsed {
         tags,
         observations,
         frontmatter_error,
+        synonyms,
     }
 }
 
@@ -287,6 +306,10 @@ fn parse_yaml(yaml: &str) -> std::result::Result<Option<Frontmatter>, String> {
             }
             "pinned" => {
                 fm.pinned = v.as_bool().unwrap_or(false);
+                fm.extra.insert(k, v);
+            }
+            "aliases" | "alias" => {
+                fm.aliases.extend(string_list(&v));
                 fm.extra.insert(k, v);
             }
             _ => {
@@ -814,6 +837,43 @@ fn percent_decode(s: &str) -> String {
 }
 
 // ---------------------------------------------------------------- observations
+
+/// The `kind` of a note whose list items are synonym groups: each item is
+/// one group, its members separated by commas (`- s3, object storage`).
+/// Other lines are prose for the reader and ignored.
+pub const SYNONYMS_KIND: &str = "synonyms";
+
+/// The synonym groups of a synonyms note's body. A member is normalised to
+/// its lowercase alphanumeric runs joined by single spaces, the form a
+/// query's words take; a group needs two distinct members.
+fn collect_synonyms(body: &str) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    let mut fence = Fence::default();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if fence.line(trimmed) || fence.inside() {
+            continue;
+        }
+        let Some(item) = ["- ", "* ", "+ "]
+            .iter()
+            .find_map(|m| trimmed.strip_prefix(m))
+        else {
+            continue;
+        };
+        let mut group: Vec<String> = Vec::new();
+        for member in item.split(',') {
+            let words = crate::search::alnum_runs(member);
+            let member = words.join(" ");
+            if !member.is_empty() && !group.contains(&member) {
+                group.push(member);
+            }
+        }
+        if group.len() >= 2 {
+            out.push(group);
+        }
+    }
+    out
+}
 
 fn collect_observations(body: &str, body_start: usize, lines: &LineIndex) -> Vec<Observation> {
     let mut out = Vec::new();

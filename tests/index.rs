@@ -1103,10 +1103,13 @@ fn an_index_from_before_the_check_finds_notes_broken_long_ago() {
     );
     let mut store = fx.store;
     index::run(&fx.config, &mut store, &IndexOptions::default()).unwrap();
-    // Undo v8 by hand: what a database written before the check holds.
+    // Undo v9 and v8 by hand: what a database written before the check holds.
     store
         .conn()
-        .execute_batch("ALTER TABLE docs DROP COLUMN frontmatter_error; PRAGMA user_version = 7;")
+        .execute_batch(
+            "DROP TABLE synonyms; ALTER TABLE docs DROP COLUMN aliases;
+             ALTER TABLE docs DROP COLUMN frontmatter_error; PRAGMA user_version = 7;",
+        )
         .unwrap();
     drop(store);
     age_all(&fx.base);

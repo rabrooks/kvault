@@ -12,7 +12,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use crate::error::{Error, Result};
 
 /// Current schema version. Bump with every DDL change.
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 /// Minimum `SQLite` version: `FTS5` `contentless_delete` arrived in 3.43.0.
 pub const MIN_SQLITE_VERSION: i32 = 3_043_000;
@@ -167,6 +167,20 @@ ALTER TABLE docs ADD COLUMN frontmatter_error TEXT;
 UPDATE roots SET parser_version = NULL;
 ";
 
+/// v9: a document's other names (`aliases:` frontmatter, one per line) and
+/// the synonym groups of notes of `kind: synonyms`, one row per member.
+/// Both start empty, so every root is marked for re-parse.
+const MIGRATE_V9: &str = "
+ALTER TABLE docs ADD COLUMN aliases TEXT;
+CREATE TABLE synonyms (
+    doc_id INTEGER NOT NULL REFERENCES docs(id) ON DELETE CASCADE,
+    grp    INTEGER NOT NULL,
+    term   TEXT NOT NULL
+);
+CREATE INDEX synonyms_doc ON synonyms(doc_id);
+UPDATE roots SET parser_version = NULL;
+";
+
 /// `meta` key holding the configured project aliases as a JSON object,
 /// alias → canonical name. Written by `index` so readers that never load
 /// the config (search, list, brief) resolve names the same way.
@@ -293,6 +307,10 @@ impl Store {
         if current == 7 {
             self.conn.execute_batch(MIGRATE_V8)?;
             current = 8;
+        }
+        if current == 8 {
+            self.conn.execute_batch(MIGRATE_V9)?;
+            current = 9;
         }
         debug_assert_eq!(current, SCHEMA_VERSION);
         self.conn.execute(
@@ -494,7 +512,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, SCHEMA_VERSION);
-        assert_eq!(s.meta("schema_version").unwrap().as_deref(), Some("8"));
+        assert_eq!(s.meta("schema_version").unwrap().as_deref(), Some("9"));
         let indexes: i64 = s
             .conn()
             .query_row(

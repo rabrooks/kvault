@@ -431,3 +431,41 @@ fn a_teammates_note_with_bad_frontmatter_is_not_reported_from_the_mirror() {
         .success()
         .stdout(predicate::str::contains("frontmatter").not());
 }
+
+#[test]
+fn shared_synonym_groups_expand_a_teammates_searches() {
+    let shared = tempfile::tempdir().unwrap();
+    let ann = person(shared.path());
+    let bob = person(shared.path());
+    write(
+        &ann.fx.base.join("proj-a/notes/words.md"),
+        "---\nkind: synonyms\n---\n- autoscaler, elastic scaling\n",
+    );
+    ann.kvault().args(["index", "-q"]).assert().success();
+    ann.kvault()
+        .args([
+            "team",
+            "share",
+            "--global",
+            &ann.note("proj-a/notes/words.md"),
+        ])
+        .assert()
+        .success();
+    bob.kvault().args(["team", "sync", "-q"]).assert().success();
+    bob.kvault()
+        .args(["synonyms"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("_global/words.md"))
+        .stdout(predicate::str::contains("autoscaler, elastic scaling"));
+    // Bob's notes never say "elastic scaling"; the shared group finds the
+    // autoscaler note.
+    bob.kvault()
+        .args(["search", "elastic scaling"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "(a synonym of \"elastic scaling\")",
+        ))
+        .stdout(predicate::str::contains("other.md"));
+}

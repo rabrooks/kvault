@@ -22,6 +22,7 @@ use crate::fuzzy::{self, Corrector};
 use crate::querylog::{LoggedHit, PromptHit};
 use crate::search::{self, Query, SearchOptions, Unit};
 use crate::store::Store;
+use crate::synonyms::Synonyms;
 
 /// Fewest words, after stopwords, for a prompt to be searched. "yes do
 /// it" and "continue" carry no topic.
@@ -218,16 +219,23 @@ pub fn run(store: &Store, prompt: &str, session: &Session<'_>) -> Result<Outcome
         return Ok(skipped(Skip::Short, Vec::new()));
     }
     let mut corrector = Corrector::new(store);
+    let synonyms = Synonyms::load(store)?;
     let Terms {
         words: terms,
         exact,
-    } = terms(store, &words, &mut corrector)?;
+    } = terms(store, &words, &mut corrector, &synonyms)?;
     if exact < MIN_TERMS {
         return Ok(skipped(Skip::FewTerms, terms));
     }
     // Corrected here, with the vocabulary `terms` already read, so the
     // search finds nothing left to correct and does not read it again.
-    let (query, _) = corrector.correct(&Query::parse(&terms.join(" ")))?;
+    // Words naming a synonym group are kept, as the search keeps them.
+    let query = Query::parse(&terms.join(" "));
+    let keep: Vec<usize> = search::expansions(store, &synonyms, &query)?
+        .iter()
+        .flat_map(|e| e.start..e.end)
+        .collect();
+    let (query, _) = corrector.correct_except(&query, &keep)?;
     let result = search::run(
         store,
         &query,
@@ -330,9 +338,19 @@ pub fn words(prompt: &str) -> Vec<String> {
 /// [`MIN_TERMS`] or [`ADD_MIN_TERMS`]. `corrector` is the caller's so the
 /// vocabulary it reads can be reused.
 ///
+/// A word the index lacks that names a synonym group whose other members
+/// it holds counts as an indexed word, by the chunks holding those
+/// members: a person wrote down that the two mean the same, which says more
+/// than a near spelling does.
+///
 /// # Errors
 /// Returns an error if the index cannot be queried.
-pub fn terms(store: &Store, words: &[String], corrector: &mut Corrector<'_>) -> Result<Terms> {
+pub fn terms(
+    store: &Store,
+    words: &[String],
+    corrector: &mut Corrector<'_>,
+    synonyms: &Synonyms,
+) -> Result<Terms> {
     let mut found: Vec<(i64, usize, &String)> = Vec::new();
     let mut unknown: Vec<&String> = Vec::new();
     let mut total = 0;
@@ -341,6 +359,10 @@ pub fn terms(store: &Store, words: &[String], corrector: &mut Corrector<'_>) -> 
             continue;
         };
         total = chunks;
+        let containing = match synonyms.expand(&Query::parse(w)).first() {
+            Some(e) if containing == 0 => search::chunks_with_synonyms(store, e)?,
+            _ => containing,
+        };
         if containing == 0 {
             if fuzzy::correctable(w) {
                 unknown.push(w);
