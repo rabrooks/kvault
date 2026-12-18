@@ -152,17 +152,17 @@ impl Synonyms {
             .collect()
     }
 
-    /// The other members of every group with a member spelled `words` (by
-    /// stem), in the order written, each once and never `words` itself.
+    /// The other members of every group with a member spelled `words` (see
+    /// [`key`]), in the order written, each once and never `words` itself.
     fn others(&self, words: &[String]) -> Vec<String> {
-        let key: Vec<String> = words.iter().map(|w| stem(w)).collect();
+        let typed = key(words);
         let mut out: Vec<String> = Vec::new();
         for group in &self.groups {
-            if !group.iter().any(|m| stems(m) == key) {
+            if !group.iter().any(|m| key(m) == typed) {
                 continue;
             }
             for m in group {
-                if stems(m) != key {
+                if key(m) != typed {
                     let joined = m.join(" ");
                     if !out.contains(&joined) {
                         out.push(joined);
@@ -173,11 +173,12 @@ impl Synonyms {
         out
     }
 
-    /// Lengths, in words, of the members, longest first: a query is matched
-    /// against the longest member first, so `object storage` is one run, not
-    /// two words of which `storage` might name another group.
+    /// Lengths, in words a query keeps, of the members, longest first: a
+    /// query is matched against the longest member first, so `object
+    /// storage` is one run, not two words of which `storage` might name
+    /// another group.
     fn lengths(&self) -> Vec<usize> {
-        let mut lens: Vec<usize> = self.groups.iter().flatten().map(Vec::len).collect();
+        let mut lens: Vec<usize> = self.groups.iter().flatten().map(|m| key(m).len()).collect();
         lens.sort_unstable_by(|a, b| b.cmp(a));
         lens.dedup();
         lens
@@ -239,36 +240,35 @@ pub struct Listed {
 /// Returns an error if the index cannot be read.
 pub fn list(store: &Store) -> Result<Vec<Listed>> {
     let mut stmt = store.conn().prepare_cached(
-        "SELECT r.path, r.project, d.rel_path, s.grp, s.term FROM synonyms s
+        "SELECT d.id, r.path, r.project, d.rel_path, s.grp, s.term FROM synonyms s
          JOIN docs d ON d.id = s.doc_id JOIN roots r ON r.id = d.root_id
          WHERE d.active = 1 AND r.present = 1
          ORDER BY r.path, d.rel_path, s.grp, s.rowid",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, Option<String>>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, i64>(3)?,
-            r.get::<_, String>(4)?,
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, String>(5)?,
         ))
     })?;
     let mut out: Vec<Listed> = Vec::new();
-    let mut last_group = None;
+    let mut last = None;
     for row in rows {
-        let (root, project, rel, grp, term) = row?;
-        let path = crate::search::display_path(&root, project.as_deref(), &rel);
-        if out.last().is_none_or(|l| l.path != path) {
+        let (doc, root, project, rel, grp, term) = row?;
+        if last.is_none_or(|(d, _)| d != doc) {
             out.push(Listed {
-                path: path.clone(),
+                path: crate::search::display_path(&root, project.as_deref(), &rel),
                 groups: Vec::new(),
             });
-            last_group = None;
         }
         let Some(note) = out.last_mut() else { continue };
-        if last_group != Some(grp) {
+        if last != Some((doc, grp)) {
             note.groups.push(Vec::new());
-            last_group = Some(grp);
+            last = Some((doc, grp));
         }
         if let Some(g) = note.groups.last_mut() {
             g.push(term);
@@ -277,19 +277,33 @@ pub fn list(store: &Store) -> Result<Vec<Listed>> {
     Ok(out)
 }
 
-fn stems(words: &[String]) -> Vec<String> {
-    words.iter().map(|w| stem(w)).collect()
+/// What a member or a run of query words is compared by: its words'
+/// stems, without stopwords when it has other words. A query drops its
+/// stopwords, so `terms of service` typed as words reaches the parser as
+/// `terms service`, and must still name the member `terms of service`.
+fn key(words: &[String]) -> Vec<String> {
+    let kept: Vec<&String> = words
+        .iter()
+        .filter(|w| !crate::search::is_stopword(w))
+        .collect();
+    let kept = if kept.is_empty() {
+        words.iter().collect()
+    } else {
+        kept
+    };
+    kept.into_iter().map(|w| stem(w)).collect()
 }
 
-/// The first `len` words of `units`, and how many units they took: a run of
-/// single unquoted words, or one unquoted phrase of exactly `len` words.
-/// `None` when the units do not start with such a run.
+/// The first words of `units` that could name a member of `len` words (see
+/// [`key`]), and how many units they took: a run of `len` single unquoted
+/// words, or one unquoted phrase. `None` when the units do not start with
+/// such a run.
 fn run_words(units: &[Unit], len: usize) -> Option<(Vec<String>, usize)> {
     match units.first()? {
         Unit::Phrase {
             words,
             quoted: false,
-        } if words.len() == len => return Some((words.clone(), 1)),
+        } if key(words).len() == len => return Some((words.clone(), 1)),
         _ => {}
     }
     let mut words = Vec::with_capacity(len);
@@ -374,6 +388,18 @@ mod tests {
     }
 
     #[test]
+    fn a_member_with_a_stopword_matches_the_words_a_query_keeps() {
+        let s = syn(&[&["tos", "terms of service"]]);
+        let e = s.expand(&Query::parse("terms of service changes"));
+        assert_eq!((e[0].start, e[0].end), (0, 2));
+        assert_eq!(e[0].synonyms, vec!["tos"]);
+        let e = s.expand(&Query::parse("terms-of-service"));
+        assert_eq!(e[0].synonyms, vec!["tos"]);
+        let e = s.expand(&Query::parse("tos"));
+        assert_eq!(e[0].synonyms, vec!["terms of service"]);
+    }
+
+    #[test]
     fn a_compound_token_is_a_phrase_member() {
         let s = syn(&[&["gpu fleet", "rental budget"]]);
         let e = s.expand(&Query::parse("gpu-fleet costs"));
@@ -385,6 +411,8 @@ mod tests {
     fn quoted_and_lex_queries_are_never_expanded() {
         let s = syn(&[&["timecard", "timesheet"]]);
         assert!(s.expand(&Query::parse("\"timecard\"")).is_empty());
+        let s = syn(&[&["s3", "object storage"]]);
+        assert!(s.expand(&Query::parse("\"s3\"")).is_empty());
         assert!(s.expand(&Query::parse("lex: timecard")).is_empty());
     }
 

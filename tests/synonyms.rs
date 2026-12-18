@@ -174,13 +174,19 @@ fn a_multi_word_member_expands_as_a_phrase() {
 }
 
 #[test]
-fn a_synonyms_note_is_found_only_by_asking_for_it() {
-    let fx = with_synonyms();
+fn a_synonyms_note_is_left_out_of_search_and_its_words_out_of_the_index() {
+    let mut fx = with_synonyms();
+    write(
+        &fx.base.join("proj-a/notes/hpa.md"),
+        "---\nkind: synonyms\n---\n- hpa, autoscaler\n",
+    );
+    reindex(&mut fx);
     let r = search::run(&fx.store, &Query::parse("timesheet"), &opts()).unwrap();
     assert!(!paths(&r.hits).contains(&"synonyms.md".to_owned()));
+    // Its title still finds it when asked for by kind.
     let r = search::run(
         &fx.store,
-        &Query::parse("timesheet"),
+        &Query::parse("synonyms"),
         &SearchOptions {
             kind: Some("synonyms".into()),
             ..opts()
@@ -188,6 +194,65 @@ fn a_synonyms_note_is_found_only_by_asking_for_it() {
     )
     .unwrap();
     assert_eq!(paths(&r.hits), vec!["synonyms.md"]);
+    // `hpa` is written only in a synonyms note: no word of the index, so
+    // the prompt hook counts it by the notes holding "autoscaler", and typo
+    // correction never offers a word only that note holds.
+    assert_eq!(
+        search::chunks_containing(&fx.store, "hpa")
+            .unwrap()
+            .map(|c| c.0),
+        Some(0)
+    );
+    let terms = kvault::prompt::terms(
+        &fx.store,
+        &["hpa".to_owned(), "pods".to_owned(), "services".to_owned()],
+        &mut kvault::fuzzy::Corrector::new(&fx.store),
+        &Synonyms::load(&fx.store).unwrap(),
+    )
+    .unwrap();
+    assert!(terms.words.contains(&"hpa".to_owned()), "{terms:?}");
+}
+
+#[test]
+fn an_alias_in_the_links_own_root_beats_a_title_elsewhere() {
+    let mut fx = fixture();
+    write(
+        &fx.base.join("proj-a/notes/deploy.md"),
+        "---\naliases: [Deploy Guide]\n---\n# Shipping\n\nSteps.\n",
+    );
+    write(
+        &fx.base.join("proj-b/notes/guide.md"),
+        "# Deploy Guide\n\nOther project's steps.\n",
+    );
+    write(
+        &fx.base.join("proj-a/notes/links.md"),
+        "# Links\n\nSee [[Deploy Guide]].\n",
+    );
+    reindex(&mut fx);
+    let target: String = fx
+        .store
+        .conn()
+        .query_row(
+            "SELECT t.rel_path FROM links l JOIN docs d ON d.id = l.from_doc_id
+             JOIN docs t ON t.id = l.to_doc_id WHERE d.rel_path = 'links.md'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(target, "deploy.md");
+}
+
+#[test]
+fn each_synonyms_note_is_listed_with_its_own_groups() {
+    let mut fx = with_synonyms();
+    write(
+        &fx.base.join("proj-b/notes/synonyms.md"),
+        "---\nkind: synonyms\n---\n- k8s, kubernetes\n",
+    );
+    reindex(&mut fx);
+    let listed = kvault::synonyms::list(&fx.store).unwrap();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert!(listed.iter().all(|l| l.groups.iter().all(|g| g.len() <= 3)));
 }
 
 #[test]

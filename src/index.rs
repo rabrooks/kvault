@@ -713,6 +713,7 @@ fn replace_doc(
         "INSERT INTO chunks_stem(rowid, title, heading_path, body) VALUES (?1, ?2, ?3, ?4)",
     )?;
     let stem_title = fuzzy::stem_text(&fts_title);
+    let synonyms_note = parsed.frontmatter.is_synonyms();
     for c in &parsed.chunks {
         let body = &text[c.byte_start..c.byte_end];
         let chunk_hash = chunk_hash(&file.abs_path.to_string_lossy(), &c.heading_path, body);
@@ -729,6 +730,14 @@ fn replace_doc(
             chunk_hash
         ])?;
         let chunk_id = tx.last_insert_rowid();
+        report.chunks += 1;
+        // A synonyms note's words are kept out of the search tables: it is
+        // read through `kvault synonyms`, and as text it would make every
+        // member look like an indexed word to typo correction, the prompt
+        // hook and the rarity of a word.
+        if synonyms_note {
+            continue;
+        }
         ins_fts.execute(params![
             chunk_id,
             fts_title,
@@ -742,7 +751,6 @@ fn replace_doc(
             fuzzy::stem_text(&c.heading_path),
             fuzzy::stem_text(body)
         ])?;
-        report.chunks += 1;
     }
 
     let mut ins_link = tx.prepare_cached(
@@ -986,14 +994,11 @@ fn resolve_links(tx: &Transaction<'_>) -> Result<usize> {
         rows.filter_map(std::result::Result::ok).collect()
     };
 
-    let pick = |cands: Option<&Vec<&DocKey>>, root_id: i64| -> Option<i64> {
-        let cands = cands?;
-        cands
-            .iter()
-            .find(|d| d.root_id == root_id)
-            .or_else(|| cands.first())
-            .map(|d| d.id)
+    // Every name in the link's own root first, then every name anywhere.
+    let in_root = |cands: Option<&Vec<&DocKey>>, root_id: i64| -> Option<i64> {
+        cands?.iter().find(|d| d.root_id == root_id).map(|d| d.id)
     };
+    let anywhere = |cands: Option<&Vec<&DocKey>>| -> Option<i64> { cands?.first().map(|d| d.id) };
 
     let mut remaining = 0;
     let mut upd = tx.prepare_cached("UPDATE links SET to_doc_id = ?1 WHERE rowid = ?2")?;
@@ -1008,12 +1013,16 @@ fn resolve_links(tx: &Transaction<'_>) -> Result<usize> {
                 .file_name()
                 .map(|s| link_key(&s.to_string_lossy()))
                 .unwrap_or_default();
+            let names = [
+                by_stem.get(stem_key.as_str()),
+                by_title.get(key.as_str()),
+                by_alias.get(key.as_str()),
+            ];
             by_path
                 .get(&(root_id, format!("{raw}.md").as_str()))
                 .copied()
-                .or_else(|| pick(by_stem.get(stem_key.as_str()), root_id))
-                .or_else(|| pick(by_title.get(key.as_str()), root_id))
-                .or_else(|| pick(by_alias.get(key.as_str()), root_id))
+                .or_else(|| names.iter().find_map(|c| in_root(*c, root_id)))
+                .or_else(|| names.iter().find_map(|c| anywhere(*c)))
         };
         if resolved != current {
             upd.execute(params![resolved, rowid])?;
