@@ -98,6 +98,7 @@ fn run(command: Command) -> kvault::Result<()> {
             list_docs(&filter, &show, json)
         }
         Command::Fields { key, scope } => show_fields(key.as_deref(), scope),
+        Command::Synonyms => show_synonyms(),
         Command::Search(args) => search(&args),
         Command::Get { target, doc } => {
             let store = open_store()?;
@@ -753,6 +754,25 @@ fn list_docs(filter: &ListFilter, show: &[String], json: bool) -> kvault::Result
         );
     }
     outln!("{} documents", docs.len());
+    Ok(())
+}
+
+fn show_synonyms() -> kvault::Result<()> {
+    let store = open_store()?;
+    let notes = kvault::synonyms::list(&store)?;
+    if notes.is_empty() {
+        outln!(
+            "no synonym groups; write them in a note with `kind: {}`, one group per list item",
+            kvault::markdown::SYNONYMS_KIND
+        );
+        return Ok(());
+    }
+    for note in &notes {
+        outln!("{}", note.path);
+        for group in &note.groups {
+            outln!("  {}", group.join(", "));
+        }
+    }
     Ok(())
 }
 

@@ -162,8 +162,10 @@ Git ignore files are not honoured inside roots (they are often inside ignored di
 
 Documents are chunked by heading. Sections over 1,200 tokens split at the best blank line or
 rule, never inside a code fence; sections under 40 tokens merge into the next one. Frontmatter is
-optional: `title`, `description`, `kind`/`type`, `tags`, `created`, `updated`, `pinned` are
-lifted, everything else is kept as filterable metadata. A block that is not valid YAML (often
+optional: `title`, `description`, `kind`/`type`, `tags`, `created`, `updated`, `pinned` and
+`aliases` are lifted, everything else is kept as filterable metadata. `aliases` (a string or
+a list, as in Obsidian) are a note's other names: they are searched with its title, and
+`[[an alias]]` links to the note. A block that is not valid YAML (often
 an unquoted value containing `: `) is ignored whole and indexed as body text; `kvault index`
 names each such file with the line at fault on every run until it is fixed, and `kvault status`
 counts them. `[[wikilinks]]`, relative `.md` links,
@@ -174,9 +176,10 @@ unchanged run about 10 ms.
 
 ## Searching
 
-The agent writes the query. kvault adds two forms of matching on its own, both
-deterministic: word stems (`running` finds "run", `policies` finds "policy") and typo
-correction (`kubrenetes` is searched as `kubernetes`, and the output says so).
+The agent writes the query. kvault adds three forms of matching on its own, all
+deterministic: word stems (`running` finds "run", `policies` finds "policy"), typo
+correction (`kubrenetes` is searched as `kubernetes`), and synonym groups people write down
+(see "Synonyms"). The output names each correction and synonym used.
 
 ```
 kvault search "lambda cold start"            # bare words: any may match, each prefix-matched
@@ -190,7 +193,8 @@ kvault search ... --format cli|json|md|paths|ids --explain --per-chunk -n 20
 
 Five streams run independently and are fused by reciprocal rank fusion (k=60): all-terms
 FTS (weight 2), any-term FTS, all-terms by stem (a second FTS table holding Snowball
-English stems, weight 1), exact title match, and tag match. A note with the literal words
+English stems, weight 1), exact title or alias match, and tag match; a sixth, of weight
+0.25, ranks notes that hold the query only through a synonym. A note with the literal words
 also ranks in the literal streams, so it tends to outrank one that only shares their stems. A query word of five or more letters that matches no
 indexed word, not as a prefix and not by its stem, is replaced by the nearest indexed
 words (one edit, or two from eight letters; a swap of two letters counts as one) before
@@ -203,6 +207,46 @@ further ×0.9 inside that band. A `MEMORY.md` index in a memory root never outra
 points to on a line matching the query. Results are one chunk per document with the other
 matching chunks listed as siblings. `--explain` prints each hit's per-stream rank and raw
 score, its fused score, and per-stream timings.
+
+### Synonyms
+
+Search matches words, so a note that says "timecard" is not found by "timesheet" unless
+someone says the two are the same. Write that down once, in any indexed note whose
+frontmatter has `kind: synonyms`; each list item is one group, its members separated by
+commas, and other lines are prose for the reader:
+
+```markdown
+---
+kind: synonyms
+---
+# Synonyms
+
+- timecard, timesheet, time card
+- s3, object storage
+- k8s, kubernetes
+```
+
+A query word or run of words that names a member (by stem, so `timesheets` counts) is
+also searched as the other members, as a phrase for several words. It is expanded only
+where the notes use another member more than the word as typed: a word the notes never
+use, or use less than its other name. Where they mostly use the typed word, its synonyms
+only added notes that share some other word of the query, and on a real corpus pushed
+right answers down. Quoted words and `lex:` queries are never expanded, and a word with
+a synonym is never taken for a typo. A note that holds a synonym counts as holding the
+word when `recall` judges a weak match. The prompt hook applies groups too, which matters
+there: no agent rewords the prompt.
+
+Every group applies to every search, whatever project its note belongs to. No groups
+ship with kvault. `kvault synonyms` lists them with the note each comes from. Synonyms
+notes are left out of search results, which their word lists would otherwise top (find
+them with `--kind synonyms`). To share groups with a team, share the note:
+`kvault team share notes/synonyms.md --global`.
+
+Measured on the real corpus with a note of 23 groups (singles / paraphrase sets
+together): hit@1 0.90 → 0.88 / 0.58 → 0.67, MRR 0.95 → 0.94 / 0.76 → 0.81, no-answer
+queries kept quiet unchanged. The one single query that dropped searched for "bullhorn",
+which a broad `bullhorn, ats` group tied to every note about applicant tracking: keep
+groups to words that really are interchangeable.
 
 ### Frontmatter fields
 
@@ -620,6 +664,7 @@ kvault brief [--cwd P] [--budget N]          what the SessionStart hook injects
 kvault add --title T [--kind K] [--tags a,b] [--field K=V]   write a note and index it
 kvault list [--where K=V] [--show K,K] [--json]   indexed documents, newest first
 kvault fields [key] [--kind K] [--where K=V] frontmatter keys, or one key's values, with counts
+kvault synonyms                              synonym groups, with the note each comes from
 kvault status                                version, roots, counts, absent roots, bad frontmatter, index age
 kvault update-check [--quiet]                ask crates.io now for a newer release
 kvault report [--since 7d] [--json|--full]   what the query log says about a period

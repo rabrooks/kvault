@@ -16,7 +16,8 @@ kvault recall "<user's words>" "<technical term>" "<broader term>" --budget 1500
 ```
 
 Search matches words, not meaning: a note that says "S3" is not found by "block
-storage". kvault does no expansion, so you do it. Always send 2 to 3 phrasings of the
+storage" unless someone wrote the two down as synonyms (`kvault synonyms` lists
+them). Do not count on it: rewording is your job. Always send 2 to 3 phrasings of the
 question as separate arguments: the user's own words, the technical term or name the
 note would use, and a broader term. For "I think we have data in S3 about the
 billing export":

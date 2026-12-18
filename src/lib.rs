@@ -16,6 +16,7 @@
 //! | [`index`] | walk roots, hash, upsert docs/chunks |
 //! | [`list`] | document listing with filters |
 //! | [`search`] | query parser, streams, rank fusion, explain |
+//! | [`synonyms`] | synonym groups from `kind: synonyms` notes, query expansion |
 //! | [`render`] | output formats for `search` |
 //! | [`get`] | chunk and document text by id, path, or line window |
 //! | [`bench`] | retrieval quality and latency over a query file |
@@ -59,6 +60,7 @@ pub mod roots;
 pub mod search;
 pub mod setup;
 pub mod store;
+pub mod synonyms;
 pub mod team;
 pub mod update;
 

@@ -1,6 +1,8 @@
 //! Search: query parsing, retrieval streams, reciprocal rank fusion, explain.
 //!
-//! The agent writes the query; there is no local expander. Bare words are
+//! The agent writes the query; the only expansion is by stems, typo
+//! corrections and synonym groups people wrote (see [`crate::fuzzy`] and
+//! [`crate::synonyms`]). Bare words are
 //! OR-joined and prefix-matched, `"quoted"` words are a phrase, `-word`
 //! excludes, `tag:x` filters, and `lex: ...` passes raw `FTS5` syntax through.
 //!
@@ -10,7 +12,9 @@
 //! |---|---|---|
 //! | `strict` | `FTS5` bm25, every positive unit required | 2.0 |
 //! | `fts` | `FTS5` bm25, any positive unit | 1.0 |
-//! | `title` | every positive unit appears in `docs.title` | 1.0 |
+//! | `stem` | `FTS5` bm25 over word stems, every positive unit required | 1.0 |
+//! | `synonym` | `FTS5` bm25 over stems (literal when a word is quoted), every positive unit required, at least one through a synonym | 0.5 |
+//! | `title` | every positive unit appears in `docs.title` or an alias | 1.0 |
 //! | `tags` | query words that equal a tag | 1.0 |
 //! | `browse` | filter-only queries (`tag:x` alone): newest documents first | 1.0 |
 //!
@@ -36,6 +40,7 @@ use crate::error::{Error, Result};
 use crate::fuzzy::{Correction, Corrector};
 use crate::get::{CHUNK_REF_COLUMNS, ChunkRef, DocRef, chunk_ref_from_row};
 use crate::store::Store;
+use crate::synonyms::Synonyms;
 
 /// Reciprocal rank fusion constant.
 pub const RRF_K: f64 = 60.0;
@@ -74,8 +79,15 @@ pub const INDEX_FILE: &str = "MEMORY.md";
 /// and target share a root and so an authority, so any ratio below 1 keeps
 /// the pointer directly beneath the target.
 const INDEX_CAP_RATIO: f64 = 0.99;
+/// Weight of the synonym stream, a quarter of the any-term literal stream.
+/// The stream ranks only notes that hold the query through a synonym, which
+/// then compete with notes holding some of the words as typed. On a real
+/// corpus with two dozen groups, 0.25 and 0.1 did best; 0.5 and 1.0 let
+/// notes matching a broad group outrank the right note. See
+/// [`crate::synonyms`].
+const SYNONYM_WEIGHT: f64 = 0.25;
 /// Words at least this long are prefix-matched (`word*`).
-const PREFIX_MIN_LEN: usize = 3;
+pub(crate) const PREFIX_MIN_LEN: usize = 3;
 /// Sibling chunk ids listed per document hit.
 const MAX_SIBLINGS: usize = 5;
 /// Hex digits of the chunk hash printed as its id. Eight digits are 32
@@ -145,7 +157,7 @@ impl Unit {
     /// parser prefix-matches every unquoted word of [`PREFIX_MIN_LEN`] or
     /// more characters, so a longer word that is not prefix-matched was
     /// quoted.
-    fn is_quoted(&self) -> bool {
+    pub(crate) fn is_quoted(&self) -> bool {
         match self {
             Self::Term { word, prefix } => !prefix && word.chars().count() >= PREFIX_MIN_LEN,
             Self::Phrase { quoted, .. } => *quoted,
@@ -238,6 +250,10 @@ pub struct Query {
     pub excluded_tags: Vec<String>,
     /// Raw `FTS5` expression from a `lex:` query, passed through untouched.
     pub lexical: Option<String>,
+    /// Runs of positive units that name a synonym group, set by the search
+    /// (never by [`Query::parse`]); see [`crate::synonyms`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub synonyms: Vec<crate::synonyms::Expansion>,
 }
 
 impl Query {
@@ -425,6 +441,64 @@ impl Query {
             .map(Unit::stem_fts)
             .collect::<Option<_>>()?;
         Some(format!("({})", pos.join(" AND ")))
+    }
+
+    /// Expression for chunks that hold the query only through a synonym:
+    /// every positive unit required, at least one run naming a synonym
+    /// group matched by another member, and the other runs by any member,
+    /// the typed one included. A chunk holding every word as typed is left
+    /// to the literal and stem streams, so this stream adds notes rather
+    /// than counting those again. Over `chunks_stem` (`stems`), every word
+    /// as its stem, so `approval` still finds "approved" beside a synonym;
+    /// `None` there when a unit is quoted, which only the literal form can
+    /// match. Exclusions are left to the caller in the stem form, as for
+    /// [`Query::fts_stem`]. `None` when nothing was expanded.
+    #[must_use]
+    pub fn fts_synonym(&self, stems: bool) -> Option<String> {
+        if self.synonyms.is_empty() || self.lexical.is_some() {
+            return None;
+        }
+        let unit_fts = |u: &Unit| if stems { u.stem_fts() } else { Some(u.fts()) };
+        let mut alternatives = Vec::new();
+        for through in &self.synonyms {
+            let mut parts = Vec::new();
+            let mut i = 0;
+            while i < self.positive.len() {
+                if let Some(e) = self.synonyms.iter().find(|e| e.start == i) {
+                    let synonyms = e.fts(stems).into_iter();
+                    if std::ptr::eq(e, through) {
+                        parts.push(any_of(synonyms));
+                    } else {
+                        let run: Vec<String> = self.positive
+                            [e.start..e.end.min(self.positive.len())]
+                            .iter()
+                            .map(unit_fts)
+                            .collect::<Option<_>>()?;
+                        let typed = if run.len() == 1 {
+                            run.join("")
+                        } else {
+                            format!("({})", run.join(" AND "))
+                        };
+                        parts.push(any_of(std::iter::once(typed).chain(synonyms)));
+                    }
+                    i = e.end.max(i + 1);
+                } else {
+                    parts.push(unit_fts(&self.positive[i])?);
+                    i += 1;
+                }
+            }
+            alternatives.push(format!("({})", parts.join(" AND ")));
+        }
+        let mut expr = any_of(alternatives.into_iter());
+        if !stems && let Some(neg) = self.fts_exclude() {
+            expr = format!("{expr} NOT {neg}");
+        }
+        Some(expr)
+    }
+
+    /// The expansion positive unit `i` belongs to, if any.
+    fn expansion_of(&self, i: usize) -> Option<&crate::synonyms::Expansion> {
+        self.synonyms.iter().find(|e| (e.start..e.end).contains(&i))
     }
 
     fn join_fts(&self, op: &str) -> Option<String> {
@@ -621,6 +695,38 @@ pub fn chunks_matching(store: &Store, unit: &Unit) -> Result<i64> {
         .map_err(fts_error)
 }
 
+/// How many chunks contain any synonym of an expansion, literally or by
+/// stem.
+///
+/// # Errors
+/// Returns an error if the index cannot be queried.
+pub fn chunks_with_synonyms(store: &Store, expansion: &crate::synonyms::Expansion) -> Result<i64> {
+    let (matching, exprs) = synonym_matching(expansion, 1);
+    store
+        .conn()
+        .prepare_cached(&format!("SELECT COUNT(*) FROM ({matching})"))
+        .map_err(fts_error)?
+        .query_row(params_from_iter(&exprs), |r| r.get::<_, i64>(0))
+        .map_err(fts_error)
+}
+
+/// SQL selecting the rowids of chunks holding any synonym of `expansion`,
+/// literally or by stem, its parameters numbered from `first`, with the
+/// expressions to bind.
+fn synonym_matching(expansion: &crate::synonyms::Expansion, first: usize) -> (String, Vec<String>) {
+    (
+        format!(
+            "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ?{first}
+             UNION SELECT rowid FROM chunks_stem WHERE chunks_stem MATCH ?{}",
+            first + 1
+        ),
+        vec![
+            any_of(expansion.fts(false).into_iter()),
+            any_of(expansion.fts(true).into_iter()),
+        ],
+    )
+}
+
 /// SQL selecting the rowids of chunks that contain `unit`, literally or by
 /// its stems, with the expressions to bind. Quoted text, and every unit of
 /// a `lex:` query (`exact`), matches literally only.
@@ -767,8 +873,18 @@ pub fn coverage_of_any(
     // that chunk does contain what was asked.
     let mut found = vec![0.0; chunk_ids.len()];
     let mut all = 0.0;
-    for unit in &query.positive {
-        let (matching, exprs) = unit_matching(unit, query.lexical.is_some());
+    for (i, unit) in query.positive.iter().enumerate() {
+        // A unit naming a synonym group is found where any member is: a
+        // note that answers with the other name does contain what was asked.
+        let (matching, mut exprs) = unit_matching(unit, query.lexical.is_some());
+        let matching = match query.expansion_of(i) {
+            Some(e) => {
+                let (syn, syn_exprs) = synonym_matching(e, exprs.len() + 1);
+                exprs.extend(syn_exprs);
+                format!("{matching} UNION {syn}")
+            }
+            None => matching.to_owned(),
+        };
         #[allow(clippy::cast_precision_loss)]
         let containing = conn
             .prepare_cached(&format!("SELECT COUNT(*) FROM ({matching})"))
@@ -838,6 +954,12 @@ impl Filter {
             sql.push_str(" AND (r.kind = ? OR d.kind = ?)");
             params.push(Box::new(k.clone()));
             params.push(Box::new(k.clone()));
+        } else {
+            // A synonyms note lists words, each group a line of them, so it
+            // would match every query its groups expand. It is read through
+            // `kvault synonyms`, or found with `--kind synonyms`.
+            sql.push_str(" AND (d.kind IS NULL OR lower(d.kind) != ?)");
+            params.push(Box::new(crate::markdown::SYNONYMS_KIND));
         }
         for tag in opts.tags.iter().chain(&query.tags) {
             sql.push_str(" AND d.id IN (SELECT doc_id FROM tags WHERE tag = ?)");
@@ -940,7 +1062,12 @@ pub fn run(store: &Store, query: &Query, opts: &SearchOptions) -> Result<SearchR
         return Err(Error::Other(anyhow::anyhow!("empty query")));
     }
     let typed = query;
-    let (corrected, corrections) = Corrector::new(store).correct(typed)?;
+    // A word that names a synonym group is searched for as it is, with its
+    // synonyms, even when the notes never use it: it is not a typo.
+    let expansions = expansions(store, &Synonyms::load(store)?, typed)?;
+    let keep: Vec<usize> = expansions.iter().flat_map(|e| e.start..e.end).collect();
+    let (mut corrected, corrections) = Corrector::new(store).correct_except(typed, &keep)?;
+    corrected.synonyms = expansions;
     let query = &corrected;
     let filter = Filter::build(store, opts, query)?;
     let excluded = excluded_chunks(store, query)?;
@@ -972,6 +1099,12 @@ pub fn run(store: &Store, query: &Query, opts: &SearchOptions) -> Result<SearchR
         streams.push(timed("stem", STEM_WEIGHT, || {
             stem_stream(store, &expr, query.fts_exclude().as_deref(), &filter)
         })?);
+    }
+    // Every unit required, a unit naming a synonym group matched by any of
+    // its members. Weighted below the literal streams, which a note with
+    // the words as typed also ranks in.
+    if let Some(stream) = synonym_stream(store, query, &filter)? {
+        streams.push(stream);
     }
     // Document-level streams attach to the document's best FTS chunk so the
     // fused list stays at chunk granularity.
@@ -1043,6 +1176,61 @@ pub fn run(store: &Store, query: &Query, opts: &SearchOptions) -> Result<SearchR
     })
 }
 
+/// The runs of `query` to search with their synonyms: those naming a group
+/// whose other members are in more chunks than the run as typed. Where the
+/// notes mostly use the typed word, its synonyms only bring in notes that
+/// share some other word of the query, and on a real corpus they pushed
+/// right answers down; where the notes mostly use another name, or never
+/// the typed one, the synonyms are what finds them.
+///
+/// # Errors
+/// Returns an error if the index cannot be queried.
+pub fn expansions(
+    store: &Store,
+    synonyms: &Synonyms,
+    query: &Query,
+) -> Result<Vec<crate::synonyms::Expansion>> {
+    let mut out = Vec::new();
+    for e in synonyms.expand(query) {
+        let typed = match &query.positive[e.start..e.end] {
+            [unit] => chunks_matching(store, unit)?,
+            units => {
+                let words = units.iter().map(Unit::needle).collect();
+                chunks_matching(
+                    store,
+                    &Unit::Phrase {
+                        words,
+                        quoted: false,
+                    },
+                )?
+            }
+        };
+        if typed < chunks_with_synonyms(store, &e)? {
+            out.push(e);
+        }
+    }
+    Ok(out)
+}
+
+/// The synonym stream, over stems unless a word is quoted; `None` when the
+/// query names no synonym group.
+fn synonym_stream(store: &Store, query: &Query, filter: &Filter) -> Result<Option<Stream>> {
+    if let Some(expr) = query.fts_synonym(true) {
+        return timed("synonym", SYNONYM_WEIGHT, || {
+            stem_stream(store, &expr, query.fts_exclude().as_deref(), filter)
+        })
+        .map(Some);
+    }
+    query
+        .fts_synonym(false)
+        .map(|expr| {
+            timed("synonym", SYNONYM_WEIGHT, || {
+                fts_stream(store, &expr, filter, false)
+            })
+        })
+        .transpose()
+}
+
 /// Reciprocal rank fusion constant across phrasings, much smaller than
 /// [`RRF_K`]. Each phrasing's list runs a couple of hundred notes deep, its
 /// tail made of notes that share one common word with it, so almost every
@@ -1083,7 +1271,30 @@ pub struct PhrasedResult {
     pub hits: Vec<PhrasedHit>,
 }
 
+impl SearchResult {
+    /// The runs of the query searched with their synonyms.
+    #[must_use]
+    pub fn synonyms(&self) -> &[crate::synonyms::Expansion] {
+        &self.searched.synonyms
+    }
+}
+
 impl PhrasedResult {
+    /// Every phrasing's synonym expansions, each distinct one once, in order.
+    #[must_use]
+    pub fn synonyms(&self) -> Vec<crate::synonyms::Expansion> {
+        let mut out: Vec<crate::synonyms::Expansion> = Vec::new();
+        for e in self.searches.iter().flat_map(SearchResult::synonyms) {
+            if !out
+                .iter()
+                .any(|o| o.typed == e.typed && o.synonyms == e.synonyms)
+            {
+                out.push(e.clone());
+            }
+        }
+        out
+    }
+
     /// Every phrasing's corrections, each distinct one once, in order.
     #[must_use]
     pub fn corrections(&self) -> Vec<Correction> {
@@ -1341,7 +1552,7 @@ fn stem_stream(
 
 /// The title stream is a precision stream: every positive unit (ignoring
 /// words shorter than `PREFIX_MIN_LEN`, which match too much) must appear
-/// in the title as whole words, or as the start of one for a prefix term,
+/// in the title, or in one of the note's `aliases:` names, as whole words, or as the start of one for a prefix term,
 /// the way `FTS5` would match it: `log` finds "Logging", not "Catalog". Shorter titles rank first because they are
 /// more specific. Titles are compared in Rust rather than SQL so the
 /// normalisation matches the query's, and 5k titles is a trivial scan.
@@ -1361,7 +1572,7 @@ fn title_stream(
         return Ok(Vec::new());
     }
     let sql = format!(
-        "SELECT d.id, d.title FROM docs d JOIN roots r ON r.id = d.root_id
+        "SELECT d.id, d.title, d.aliases FROM docs d JOIN roots r ON r.id = d.root_id
          WHERE d.active = 1 AND r.present = 1{}",
         filter.sql
     );
@@ -1370,18 +1581,28 @@ fn title_stream(
         .prepare_cached(&sql)?
         .query_map(
             params_from_iter(filter.params.iter().map(AsRef::as_ref)),
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
         )?
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    // A note matches by its shortest name that holds every unit.
     let mut matched: Vec<(i64, usize)> = titles
         .into_iter()
-        .filter_map(|(id, title)| {
-            let runs = alnum_runs(&title);
-            let len = runs.iter().map(|r| r.len() + 1).sum::<usize>();
-            needles
-                .iter()
-                .all(|u| u.in_runs(&runs))
-                .then_some((id, len))
+        .filter_map(|(id, title, aliases)| {
+            std::iter::once(title.as_str())
+                .chain(aliases.as_deref().unwrap_or_default().lines())
+                .filter_map(|name| {
+                    let runs = alnum_runs(name);
+                    let len = runs.iter().map(|r| r.len() + 1).sum::<usize>();
+                    needles.iter().all(|u| u.in_runs(&runs)).then_some(len)
+                })
+                .min()
+                .map(|len| (id, len))
         })
         .collect();
     matched.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));

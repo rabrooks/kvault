@@ -11,6 +11,7 @@ use crate::fuzzy::{self, Correction};
 use crate::get;
 use crate::pack::truncate;
 use crate::search::{self, Hit, Query, SearchResult};
+use crate::synonyms::{self, Expansion};
 
 /// Longest snippet line printed, in characters.
 const SNIPPET_CHARS: usize = 160;
@@ -125,6 +126,9 @@ fn cli(result: &SearchResult, needles: &Needles, explain: bool) -> String {
     if let Some(line) = fuzzy::describe(&result.corrections) {
         let _ = writeln!(out, "{line}");
     }
+    if let Some(line) = synonyms::describe(result.synonyms()) {
+        let _ = writeln!(out, "{line}");
+    }
     if result.hits.is_empty() {
         out.push_str("no results\n");
     }
@@ -221,6 +225,9 @@ fn md(result: &SearchResult, needles: &Needles) -> String {
     if let Some(line) = fuzzy::describe(&result.corrections) {
         let _ = writeln!(out, "{line}\n");
     }
+    if let Some(line) = synonyms::describe(result.synonyms()) {
+        let _ = writeln!(out, "{line}\n");
+    }
     if result.hits.is_empty() {
         out.push_str("No results.\n");
     }
@@ -255,6 +262,8 @@ struct JsonOut<'a> {
     query: &'a crate::search::Query,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     corrections: &'a [Correction],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    synonyms: &'a [Expansion],
     hits: Vec<JsonHit<'a>>,
     candidates: usize,
     timings_ms: Vec<(String, f64)>,
@@ -264,6 +273,7 @@ fn json(result: &SearchResult, needles: &Needles) -> Result<String> {
     let out = JsonOut {
         query: &result.query,
         corrections: &result.corrections,
+        synonyms: result.synonyms(),
         hits: result
             .hits
             .iter()
