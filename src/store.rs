@@ -442,12 +442,15 @@ impl BadFrontmatter {
 
 /// [`Store::bad_frontmatter`] on any connection, so the indexer can ask
 /// inside its own transaction. Documents under absent roots are left out,
-/// as they are from every other query.
+/// as they are from every other query, and so are team mirrors: a mirrored
+/// note is fixed at its source, and a local edit would be overwritten by the
+/// next sync.
 pub(crate) fn bad_frontmatter(conn: &Connection) -> Result<Vec<BadFrontmatter>> {
     let mut stmt = conn.prepare(
         "SELECT r.path, d.rel_path, d.frontmatter_error FROM docs d
          JOIN roots r ON r.id = d.root_id
-         WHERE d.active = 1 AND r.present = 1 AND d.frontmatter_error IS NOT NULL
+         WHERE d.active = 1 AND r.present = 1 AND r.kind != 'team'
+           AND d.frontmatter_error IS NOT NULL
          ORDER BY r.path, d.rel_path",
     )?;
     let rows = stmt.query_map([], |r| {

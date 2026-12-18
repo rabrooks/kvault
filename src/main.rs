@@ -348,8 +348,8 @@ fn warn_bad_frontmatter(bad: &[kvault::store::BadFrontmatter]) {
     }
     if !bad.is_empty() {
         eprintln!(
-            "hint: put the value on that line in double quotes, escaping any inside as \\\", \
-             e.g. description: \"Step 2: the \\\"next\\\" one\""
+            "hint: most often a value needs double quotes (it contains \": \" or starts with a \
+             backtick, quote or @), e.g. description: \"Step 2: next\"; indent with spaces, not tabs"
         );
     }
 }

@@ -438,7 +438,7 @@ fn index_names_notes_whose_frontmatter_does_not_parse_and_hooks_stay_quiet() {
     );
     assert!(stderr.contains("at line 3 column"), "{stderr}");
     assert!(
-        stderr.contains("hint: put the value on that line in double quotes"),
+        stderr.contains("hint: most often a value needs double quotes"),
         "{stderr}"
     );
     assert!(!stderr.contains("good.md"), "{stderr}");
