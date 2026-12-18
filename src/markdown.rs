@@ -199,8 +199,9 @@ pub fn split_frontmatter(text: &str) -> (Frontmatter, usize) {
 }
 
 /// [`split_frontmatter`], also saying why a block that did not parse was
-/// ignored. A file whose opening `---` is never closed is not an error: it
-/// is more likely a thematic break than frontmatter.
+/// ignored. Only invalid YAML is an error. A file whose opening `---` is
+/// never closed, or whose block is valid YAML but not a mapping (prose or a
+/// list between two thematic breaks), is a file without frontmatter.
 #[must_use]
 pub fn read_frontmatter(text: &str) -> FrontmatterSplit {
     let bom = if text.starts_with('\u{feff}') { 3 } else { 0 };
@@ -222,11 +223,12 @@ pub fn read_frontmatter(text: &str) -> FrontmatterSplit {
         if line == "---" || line == "..." {
             let yaml = &t[first_nl + 1..pos];
             return match parse_yaml(yaml) {
-                Ok(frontmatter) => FrontmatterSplit {
+                Ok(Some(frontmatter)) => FrontmatterSplit {
                     frontmatter,
                     body_start: bom + (end + 1).min(t.len()),
                     error: None,
                 },
+                Ok(None) => none,
                 Err(error) => FrontmatterSplit {
                     error: Some(error),
                     ..none
@@ -241,26 +243,28 @@ pub fn read_frontmatter(text: &str) -> FrontmatterSplit {
     none
 }
 
-/// Parse a frontmatter block. The error's line numbers count from the top of
-/// the file, whose first line is the opening `---`.
-fn parse_yaml(yaml: &str) -> std::result::Result<Frontmatter, String> {
+/// Parse a frontmatter block: `None` when it is valid YAML but not
+/// frontmatter. The error's line numbers count from the top of the file,
+/// whose first line is the opening `---`.
+fn parse_yaml(yaml: &str) -> std::result::Result<Option<Frontmatter>, String> {
     if yaml.trim().is_empty() {
-        return Ok(Frontmatter::default());
+        return Ok(Some(Frontmatter::default()));
     }
     let value: serde_json::Value = match serde_norway::from_str(yaml) {
         Ok(v) => v,
         Err(e) => {
-            let message = shift_line_numbers(&e.to_string(), 1);
+            let (message, shifted) = shift_line_numbers(&e.to_string(), 1);
             return Err(match e.location() {
-                Some(at) if !message.contains("line ") => {
-                    format!("{message} at line {}", at.line() + 1)
-                }
+                Some(at) if !shifted => format!("{message} (line {})", at.line() + 1),
                 _ => message,
             });
         }
     };
-    let serde_json::Value::Object(map) = value else {
-        return Err("it is not a list of `key: value` lines".to_owned());
+    let map = match value {
+        serde_json::Value::Object(map) => map,
+        // Comments only, or an explicit `~`.
+        serde_json::Value::Null => return Ok(Some(Frontmatter::default())),
+        _ => return Ok(None),
     };
     let mut fm = Frontmatter::default();
     for (k, v) in map {
@@ -290,26 +294,33 @@ fn parse_yaml(yaml: &str) -> std::result::Result<Frontmatter, String> {
             }
         }
     }
-    Ok(fm)
+    Ok(Some(fm))
 }
 
-/// Add `by` to every `line N` in a YAML error message, whose lines count
-/// from the start of the block rather than the file.
-fn shift_line_numbers(message: &str, by: usize) -> String {
+/// Add `by` to every `line N column` mark in a YAML error message, whose
+/// lines count from the start of the block rather than the file. Other text,
+/// such as a key named in the message, is left alone. Also says whether any
+/// mark was found.
+fn shift_line_numbers(message: &str, by: usize) -> (String, bool) {
+    const MARK: &str = "line ";
     let mut out = String::with_capacity(message.len());
+    let mut shifted = false;
     let mut rest = message;
-    while let Some(i) = rest.find("line ") {
-        let after = &rest[i + "line ".len()..];
+    while let Some(i) = rest.find(MARK) {
+        let after = &rest[i + MARK.len()..];
         let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        out.push_str(&rest[..i + "line ".len()]);
+        out.push_str(&rest[..i + MARK.len()]);
         match after[..digits].parse::<usize>() {
-            Ok(n) => out.push_str(&(n + by).to_string()),
-            Err(_) => out.push_str(&after[..digits]),
+            Ok(n) if after[digits..].starts_with(" column") => {
+                out.push_str(&(n + by).to_string());
+                shifted = true;
+            }
+            _ => out.push_str(&after[..digits]),
         }
         rest = &after[digits..];
     }
     out.push_str(rest);
-    out
+    (out, shifted)
 }
 
 fn scalar_string(v: &serde_json::Value) -> Option<String> {
@@ -999,10 +1010,6 @@ mod tests {
                 "while scanning a quoted scalar at line 2 column 8",
             ),
             (
-                "---\n- a\n- b\n---\nbody",
-                "not a list of `key: value` lines",
-            ),
-            (
                 "\u{feff}---\na: 1\nb: c: d\n---\nbody",
                 "at line 3 column 5",
             ),
@@ -1033,13 +1040,42 @@ mod tests {
     }
 
     #[test]
+    fn a_comment_only_block_is_empty_frontmatter() {
+        for text in ["---\n# draft\n---\nbody", "---\n~\n---\nbody"] {
+            let split = read_frontmatter(text);
+            assert_eq!(split.error, None, "{text:?}");
+            assert_eq!(&text[split.body_start..], "body");
+        }
+    }
+
+    #[test]
+    fn prose_or_a_list_between_rules_is_not_frontmatter() {
+        for text in [
+            "---\nSome intro paragraph\n---\n# Heading\n",
+            "---\n- one\n- two\n---\n# Heading\n",
+        ] {
+            let split = read_frontmatter(text);
+            assert_eq!(split.error, None, "{text:?}");
+            assert_eq!(split.body_start, 0, "{text:?}");
+        }
+    }
+
+    #[test]
     fn shifting_line_numbers_leaves_other_text_alone() {
         assert_eq!(
             shift_line_numbers("x at line 2 column 3, y at line 10 column 1", 1),
-            "x at line 3 column 3, y at line 11 column 1"
+            (
+                "x at line 3 column 3, y at line 11 column 1".to_owned(),
+                true
+            )
         );
-        assert_eq!(shift_line_numbers("a line of text", 1), "a line of text");
-        assert_eq!(shift_line_numbers("ends with line ", 1), "ends with line ");
+        for text in ["a line of text", "ends with line ", "deadline 3: bad"] {
+            assert_eq!(shift_line_numbers(text, 1), (text.to_owned(), false));
+        }
+        assert_eq!(
+            shift_line_numbers("deadline 3: bad at line 1 column 13", 1),
+            ("deadline 3: bad at line 2 column 13".to_owned(), true)
+        );
     }
 
     #[test]

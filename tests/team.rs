@@ -400,3 +400,34 @@ fn a_teammates_question_shows_once_until_a_shared_answer_closes_it() {
         assert!(!text.contains("Open questions"), "{text}");
     }
 }
+
+#[test]
+fn a_teammates_note_with_bad_frontmatter_is_not_reported_from_the_mirror() {
+    let shared = tempfile::tempdir().unwrap();
+    let bob = person(shared.path());
+    write(
+        &shared.path().join("proj-a/bad.md"),
+        "---\ndescription: Step 2): next\n---\nbody\n",
+    );
+    bob.kvault()
+        .args(["team", "sync"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1 fetched"));
+    bob.kvault()
+        .args(["list", "--kind", "team"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("bad.md"));
+    bob.kvault()
+        .args(["index"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("frontmatter").not())
+        .stderr(predicate::str::contains("bad.md").not());
+    bob.kvault()
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("frontmatter").not());
+}
